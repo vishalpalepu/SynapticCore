@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -427,10 +429,61 @@ type HTTPLLMClient struct {
 // 	return decoded.Output, nil
 // }
 
+// NewLocalOllamaClient returns an HTTPLLMClient implementing LLMCLient for a local Ollama model.
+// If baseURL is empty or non-local, it defaults to DefaultOllamaBaseURL.
+func NewLocalOllamaClient(model string, baseURL ...string) *HTTPLLMClient {
+	rawURL := ""
+	if len(baseURL) > 0 {
+		rawURL = baseURL[0]
+	}
+	return &HTTPLLMClient{
+		BaseURL: resolveLocalOllamaBaseURL(rawURL),
+		Model:   model,
+	}
+}
+
+// NewGemma4Client returns an HTTPLLMClient implementing LLMCLient for the local gemma4:e4b model.
+func NewGemma4Client(baseURL ...string) *HTTPLLMClient {
+	return NewLocalOllamaClient(LocalModelGemma4, baseURL...)
+}
+
+// NewQwen25VLClient returns an HTTPLLMClient implementing LLMCLient for the local qwen2.5vl:3b model.
+func NewQwen25VLClient(baseURL ...string) *HTTPLLMClient {
+	return NewLocalOllamaClient(LocalModelQwen25VL, baseURL...)
+}
+
+// Extract sends a chat-completions extraction request using the client's configured BaseURL, APIKey, and Model.
 // special for gemini api
 func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	return c.chatCompletions(ctx, c.BaseURL, c.APIKey, c.Model, systemPrompt, userPrompt)
+}
+
+// ExtractGemma4 extracts structured JSON using the local Ollama gemma4:e4b model.
+func (c *HTTPLLMClient) ExtractGemma4(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	return c.extractLocal(ctx, LocalModelGemma4, systemPrompt, userPrompt)
+}
+
+// ExtractQwen25VL extracts structured JSON using the local Ollama qwen2.5vl:3b model.
+func (c *HTTPLLMClient) ExtractQwen25VL(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	return c.extractLocal(ctx, LocalModelQwen25VL, systemPrompt, userPrompt)
+}
+
+func (c *HTTPLLMClient) extractLocal(ctx context.Context, model, systemPrompt, userPrompt string) (string, error) {
+	// Never forward a remote API endpoint or cloud API key to a local model call.
+	baseURL := resolveLocalOllamaBaseURL(c.BaseURL)
+	return c.chatCompletions(ctx, baseURL, "", model, systemPrompt, userPrompt)
+}
+
+func (c *HTTPLLMClient) chatCompletions(ctx context.Context, baseURL, apiKey, model, systemPrompt, userPrompt string) (string, error) {
+	if strings.TrimSpace(baseURL) == "" {
+		return "", fmt.Errorf("base URL is required")
+	}
+	if strings.TrimSpace(model) == "" {
+		return "", fmt.Errorf("model is required")
+	}
+
 	payload := map[string]any{
-		"model": c.Model,
+		"model": model,
 		"messages": []map[string]string{
 			{
 				"role":    "system",
@@ -454,12 +507,12 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 	}
 
 	// Use BaseURL instead of hardcoding
-	url := strings.TrimRight(c.BaseURL, "/") + "/chat/completions"
+	endpoint := strings.TrimRight(baseURL, "/") + "/chat/completions"
 
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
-		url,
+		endpoint,
 		bytes.NewReader(body),
 	)
 	if err != nil {
@@ -467,7 +520,9 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 
 	httpClient := &http.Client{
 		Timeout: 360 * time.Second,
@@ -510,4 +565,36 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 	}
 
 	return content, nil
+}
+
+func resolveLocalOllamaBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return DefaultOllamaBaseURL
+	}
+
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || !isLocalEndpoint(parsed) {
+		return DefaultOllamaBaseURL
+	}
+
+	path := strings.TrimSuffix(strings.TrimRight(parsed.Path, "/"), "/chat/completions")
+	if path == "" {
+		path = "/v1"
+	}
+	parsed.Path = path
+	return strings.TrimRight(parsed.String(), "/")
+}
+
+func isLocalEndpoint(u *url.URL) bool {
+	if u.Port() == "11434" {
+		return true
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "localhost", "ollama", "host.docker.internal":
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }
