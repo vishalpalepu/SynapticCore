@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,11 +29,24 @@ func (m *MockLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 			{"name": "Alice", "label": "Entity", "metadata": {"confidence": 1.0}},
 			{"name": "OpenAI", "label": "Entity", "metadata": {"confidence": 1.0}}
 		],
-		"relationships":
+		"relationships": [
+			{
+				"type": "ASSOCIATED_WITH",
+				"source_name": "Alice",
+				"source_label": "Entity",
+				"target_name": "OpenAI",
+				"target_label": "Entity",
+				"metadata": {"confidence": 1.0}
+			}
+		]
 	}`, nil
 }
 
 func TestEndToEndPipeline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live Kafka + Neo4j integration test in -short mode")
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
@@ -41,7 +55,8 @@ func TestEndToEndPipeline(t *testing.T) {
 	brokers := "localhost:9092"
 	rawTopic := "raw-documents"
 	tripleTopic := "extracted-triples"
-	groupID := "test-pipeline-group"
+	rawGroupID := "test-raw-group"
+	graphGroupID := "test-graph-group"
 
 	neo4jURI := os.Getenv("NEO4J_URI")
 	if neo4jURI == "" {
@@ -79,7 +94,7 @@ func TestEndToEndPipeline(t *testing.T) {
 
 	// 3. Setup Readers & Writers
 	rawReader := kafkago.NewReader(kafkago.ReaderConfig{
-		Brokers: []string{brokers}, GroupID: groupID, Topic: rawTopic, CommitInterval: 0,
+		Brokers: []string{brokers}, GroupID: rawGroupID, Topic: rawTopic, CommitInterval: 0,
 	})
 	defer rawReader.Close()
 
@@ -89,7 +104,7 @@ func TestEndToEndPipeline(t *testing.T) {
 	defer tripleProducer.Close()
 
 	tripleReader := kafkago.NewReader(kafkago.ReaderConfig{
-		Brokers: []string{brokers}, GroupID: groupID, Topic: tripleTopic, CommitInterval: 0,
+		Brokers: []string{brokers}, GroupID: graphGroupID, Topic: tripleTopic, CommitInterval: 0,
 	})
 	defer tripleReader.Close()
 
@@ -115,10 +130,22 @@ func TestEndToEndPipeline(t *testing.T) {
 		WorkerCount: 1,
 	}
 
-	go extractorWorker.Start(ctx)
-	go graphWorker.Start(ctx)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		extractorWorker.Start(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		graphWorker.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
 
-	// Ingestion the document into the raw topic (Topic 1) to trigger the pipeline
+	// Ingest the document into the raw topic (Topic 1) to trigger the pipeline
 	testDocID := fmt.Sprintf("pipeline-doc-%d", time.Now().UnixNano())
 	rawDocText := "Alice is an engineer who was hired by OpenAI."
 
@@ -128,22 +155,20 @@ func TestEndToEndPipeline(t *testing.T) {
 		Value: []byte(rawDocText),
 	})
 	if err != nil {
-		logger.Fatalf("Failed to write seed document to Kafka: %v", err)
+		t.Fatalf("Failed to write seed document to Kafka: %v", err)
 	}
 
 	logger.Printf("Awaiting async extraction and graph insertion for document %s...", testDocID)
 
 	session := driver.NewSession(ctx, neo4j.SessionConfig{AccessMode: neo4j.AccessModeRead})
-	defer driver.Close(ctx)
+	defer session.Close(ctx)
 
-	// this comes after the topic 1 is consumed and  computed to get the llm json response which is then converted to a perfect valid nodes
-	// and relationships
 	aliceUID := extractor.MakeUID("Entity", "Alice")
 	openaiUID := extractor.MakeUID("Entity", "OpenAI")
 
 	verifyQuery := `
-	MATCH (d:Document {id: $doc_id})-->(c:Chunk)
-	MATCH (a:Entity {uid: $a_uid})-->(o:Entity {uid: $o_uid})
+	MATCH (d:Document {id: $doc_id})-[:HAS_CHUNK]->(c:Chunk)
+	MATCH (a:Entity {uid: $a_uid})-[r:ASSOCIATED_WITH]->(o:Entity {uid: $o_uid})
 	RETURN a.name AS name, type(r) AS relType, a._lock AS lock
 	`
 	success := false
@@ -162,9 +187,10 @@ func TestEndToEndPipeline(t *testing.T) {
 		if err == nil && res != nil {
 			record := res.(*neo4j.Record)
 			name, _ := record.Get("name")
+			relType, _ := record.Get("relType")
 			lock, _ := record.Get("lock")
 
-			if name == "Alice" && lock == nil {
+			if name == "Alice" && relType == "ASSOCIATED_WITH" && lock == nil {
 				success = true
 				break
 			}
@@ -175,5 +201,4 @@ func TestEndToEndPipeline(t *testing.T) {
 	}
 
 	logger.Println("End-to-End Pipeline test PASSED cleanly. State validated in Neo4j.")
-
 }

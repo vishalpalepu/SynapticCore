@@ -21,47 +21,7 @@ type ExtractorWorker struct { // i want to know what it is i forgot ?
 }
 
 func (w *ExtractorWorker) Start(ctx context.Context) {
-	workerCount := w.WorkerCount
-	msgChan := make(chan kafka.Message, workerCount*2)
-	var wg sync.WaitGroup
-
-	// Spawn independent workers
-	for i := 0; i < workerCount; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			w.worker(ctx, workerID, msgChan)
-		}(i)
-	}
-
-	// Fetch Loop
-	for {
-		msg, err := w.Reader.FetchMessage(ctx) // Fetch DOES NOT commit offset
-		if err != nil {
-			if ctx.Err() != nil {
-				break // Graceful shutdown triggered
-			}
-			w.Logger.Printf("Extractor Fetch error: %v", err)
-			break
-		}
-		msgChan <- msg
-	}
-	close(msgChan) // Signal worker pool to drain
-	wg.Wait()      // Block until all workers have exited safely
-}
-
-func (w *ExtractorWorker) worker(ctx context.Context, workerID int, msgChan <-chan kafka.Message) {
-	for msg := range msgChan {
-		start := time.Now()
-
-		if err := w.processMessage(ctx, msg); err != nil {
-			w.Logger.Printf("Worker %d: Error processing message: %v", workerID, err)
-			continue
-		}
-
-		w.Logger.Printf("Worker %d: Processed message in %v", workerID, time.Since(start))
-
-	}
+	runWorkerPool(ctx, w.Reader, w.WorkerCount, w.Logger, "Extractor", w.processMessage)
 }
 
 func (w *ExtractorWorker) processMessage(ctx context.Context, msg kafka.Message) error {
@@ -79,7 +39,7 @@ func (w *ExtractorWorker) processMessage(ctx context.Context, msg kafka.Message)
 	// parallel extraction of triples from chunks
 
 	var mu sync.Mutex
-	g, ctx := errgroup.WithContext(ctx)
+	g, gctx := errgroup.WithContext(ctx)
 	// LIMIT chunk concurrency to avoid overwhelming the system
 	g.SetLimit(1) // 1 because it needs to be sequential as the next chunk has 10% of previous chunk, if we do in parallel then it will create duplicate triples
 
@@ -87,7 +47,7 @@ func (w *ExtractorWorker) processMessage(ctx context.Context, msg kafka.Message)
 		chunk := chunk // capture range variable
 
 		g.Go(func() error {
-			res, err := w.Transformer.ExtractChunkOptimized(ctx, chunk)
+			res, err := w.Transformer.ExtractChunkOptimized(gctx, chunk)
 			if err != nil {
 				return err
 			}
@@ -116,10 +76,5 @@ func (w *ExtractorWorker) processMessage(ctx context.Context, msg kafka.Message)
 		Value: val,
 	})
 
-	if err != nil {
-		return err
-	}
-
-	// OFFSET COMMIT
-	return w.Reader.CommitMessages(ctx, msg)
+	return err
 }

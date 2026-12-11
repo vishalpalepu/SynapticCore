@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -382,59 +383,30 @@ type HTTPLLMClient struct {
 	Model   string
 }
 
-// func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-// 	payload := map[string]any{
-// 		"model": c.Model,
-// 		"messages": []map[string]string{
-// 			{"role": "system", "content": systemPrompt},
-// 			{"role": "user", "content": userPrompt},
-// 		},
-// 		"temperature": 0.0,
-// 	}
+const (
+	// DefaultOllamaBaseURL is the default local Ollama OpenAI-compatible base URL.
+	DefaultOllamaBaseURL = "http://localhost:11434/v1"
+	// LocalModelGemma4 is the local Gemma 4 Ollama model tag.
+	LocalModelGemma4 = "gemma4:e4b"
+	// LocalModelQwen25VL is the local Qwen 2.5 VL Ollama model tag.
+	LocalModelQwen25VL = "qwen2.5vl:3b"
+)
 
-// 	b, err := json.Marshal(payload)
-
-// 	if err != nil {
-// 		return "", err
-// 	}
-
-// 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL, bytes.NewReader(b))
-// 	if err != nil {
-// 		return "", err
-// 	}
-
-// 	req.Header.Set("Content-Type", "application/json")
-// 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
-
-// 	client := &http.Client{Timeout: 45 * time.Second}
-
-// 	resp, err := client.Do(req)
-// 	if err != nil {
-// 		return "", err
-// 	}
-// 	defer resp.Body.Close()
-
-// 	if resp.StatusCode >= 300 {
-// 		return "", errors.New(resp.Status)
-// 	}
-
-// 	var decoded struct {
-// 		Output string `json:"output"`
-// 	}
-
-// 	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
-// 		return "", err
-// 	}
-
-// 	return decoded.Output, nil
-// }
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
 
 // NewLocalOllamaClient returns an HTTPLLMClient implementing LLMCLient for a local Ollama model.
-// If baseURL is empty or non-local, it defaults to DefaultOllamaBaseURL.
+// If baseURL is empty or non-local, it defaults to OLLAMA_BASE_URL or DefaultOllamaBaseURL.
 func NewLocalOllamaClient(model string, baseURL ...string) *HTTPLLMClient {
 	rawURL := ""
 	if len(baseURL) > 0 {
 		rawURL = baseURL[0]
+	} else {
+		rawURL = os.Getenv("OLLAMA_BASE_URL")
 	}
 	return &HTTPLLMClient{
 		BaseURL: resolveLocalOllamaBaseURL(rawURL),
@@ -444,12 +416,12 @@ func NewLocalOllamaClient(model string, baseURL ...string) *HTTPLLMClient {
 
 // NewGemma4Client returns an HTTPLLMClient implementing LLMCLient for the local gemma4:e4b model.
 func NewGemma4Client(baseURL ...string) *HTTPLLMClient {
-	return NewLocalOllamaClient(LocalModelGemma4, baseURL...)
+	return NewLocalOllamaClient(envOrDefault("LOCAL_MODEL_GEMMA4", LocalModelGemma4), baseURL...)
 }
 
 // NewQwen25VLClient returns an HTTPLLMClient implementing LLMCLient for the local qwen2.5vl:3b model.
 func NewQwen25VLClient(baseURL ...string) *HTTPLLMClient {
-	return NewLocalOllamaClient(LocalModelQwen25VL, baseURL...)
+	return NewLocalOllamaClient(envOrDefault("LOCAL_MODEL_QWEN25VL", LocalModelQwen25VL), baseURL...)
 }
 
 // Extract sends a chat-completions extraction request using the client's configured BaseURL, APIKey, and Model.
@@ -460,17 +432,21 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 
 // ExtractGemma4 extracts structured JSON using the local Ollama gemma4:e4b model.
 func (c *HTTPLLMClient) ExtractGemma4(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	return c.extractLocal(ctx, LocalModelGemma4, systemPrompt, userPrompt)
+	return c.extractLocal(ctx, envOrDefault("LOCAL_MODEL_GEMMA4", LocalModelGemma4), systemPrompt, userPrompt)
 }
 
 // ExtractQwen25VL extracts structured JSON using the local Ollama qwen2.5vl:3b model.
 func (c *HTTPLLMClient) ExtractQwen25VL(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	return c.extractLocal(ctx, LocalModelQwen25VL, systemPrompt, userPrompt)
+	return c.extractLocal(ctx, envOrDefault("LOCAL_MODEL_QWEN25VL", LocalModelQwen25VL), systemPrompt, userPrompt)
 }
 
 func (c *HTTPLLMClient) extractLocal(ctx context.Context, model, systemPrompt, userPrompt string) (string, error) {
 	// Never forward a remote API endpoint or cloud API key to a local model call.
-	baseURL := resolveLocalOllamaBaseURL(c.BaseURL)
+	rawURL := c.BaseURL
+	if strings.TrimSpace(rawURL) == "" {
+		rawURL = os.Getenv("OLLAMA_BASE_URL")
+	}
+	baseURL := resolveLocalOllamaBaseURL(rawURL)
 	return c.chatCompletions(ctx, baseURL, "", model, systemPrompt, userPrompt)
 }
 

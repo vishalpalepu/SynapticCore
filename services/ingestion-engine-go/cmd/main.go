@@ -24,25 +24,7 @@ func main() {
 
 	logger := log.New(os.Stdout, "ingestion-engine: ", log.LstdFlags|log.Lshortfile)
 
-	brokers := os.Getenv("KAFKA_BROKERS")
-	if brokers == "" {
-		brokers = "localhost:9092"
-	}
-
-	rawTopic := os.Getenv("KAFKA_RAW_TOPIC")
-	if rawTopic == "" {
-		rawTopic = "raw-documents"
-	}
-
-	tripleTopic := os.Getenv("KAFKA_TRIPLE_TOPIC")
-	if tripleTopic == "" {
-		tripleTopic = "extracted-triples"
-	}
-
-	groupID := os.Getenv("KAFKA_GROUP_ID")
-	if groupID == "" {
-		groupID = "synaptic-memory-grou"
-	}
+	kafkaCfg := kafka.LoadConfig()
 
 	neo4jURI := os.Getenv("NEO4J_URI")
 	if neo4jURI == "" {
@@ -61,7 +43,7 @@ func main() {
 
 	onthologyPath := os.Getenv("ONTOLOGY_PATH")
 	if onthologyPath == "" {
-		onthologyPath = "../../shared/docs/ontology-v1.yaml"
+		onthologyPath = "../../shared/docs/onthology-v1.yaml"
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) //stops when ctrl+c (os.Interrupt) or kill command (syscall.SIGTERM) is sent
@@ -72,7 +54,7 @@ func main() {
 	if err != nil {
 		logger.Fatalf("Neo4j Connection Failed: %v", err)
 	}
-	driver.Close(ctx)
+	defer driver.Close(ctx)
 
 	writer := &graph.Writer{
 		Driver: driver,
@@ -95,8 +77,8 @@ func main() {
 		APIKey:  os.Getenv("LLM_API_KEY"),
 		Model:   os.Getenv("LLM_MODEL"),
 	}
-	// Token Bucket: Throttling client calls to prevent 429 API bans
-	rateLimter := limiter.NewTokenBucket(5, 3600) // 5 calls per hour
+	// Token Bucket: Throttling client calls to prevent 429 API bans (5 calls/hour)
+	rateLimter := limiter.NewTokenBucket(5, 5.0/3600.0)
 
 	transformer := &extractor.Transformer{
 		Schema:  schema,
@@ -105,25 +87,27 @@ func main() {
 	}
 
 	rawReader := kafkago.NewReader(kafkago.ReaderConfig{
-		Brokers:        []string{brokers},
-		GroupID:        groupID,
-		Topic:          rawTopic,
+		Brokers:        kafkaCfg.Brokers,
+		GroupID:        kafkaCfg.ConsumerGroupRaw,
+		Topic:          kafkaCfg.RawTopic,
+		Dialer:         kafkaCfg.Dialer,
 		CommitInterval: 0, // Disable auto-commit to manage offsets manually after processing
 	})
 	defer rawReader.Close()
 
 	tripleProducer := &kafkago.Writer{
-		Addr:         kafkago.TCP(brokers),
-		Topic:        tripleTopic,
+		Addr:         kafkago.TCP(kafkaCfg.Brokers...),
+		Topic:        kafkaCfg.ExtractedTopic,
 		Balancer:     &kafkago.Hash{},
 		RequiredAcks: kafkago.RequireAll, // Require all replicas to acknowledge write
 	}
 	defer tripleProducer.Close()
 
 	tripleReader := kafkago.NewReader(kafkago.ReaderConfig{
-		Brokers:        []string{brokers},
-		GroupID:        groupID,
-		Topic:          tripleTopic,
+		Brokers:        kafkaCfg.Brokers,
+		GroupID:        kafkaCfg.ConsumerGroupGraph,
+		Topic:          kafkaCfg.ExtractedTopic,
+		Dialer:         kafkaCfg.Dialer,
 		CommitInterval: 0, // Disable auto-commit to manage offsets manually after processing
 	})
 	defer tripleReader.Close()
@@ -160,9 +144,6 @@ func main() {
 
 	<-ctx.Done()
 	logger.Println("SIGINT/SIGTERM detected. Initiating graceful shutdown sequence...")
-
-	rawReader.Close()
-	tripleReader.Close()
 
 	logger.Println("Awaiting active worker tasks to finish processing and drain channels...")
 	wg.Wait()

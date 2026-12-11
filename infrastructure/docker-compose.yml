@@ -40,9 +40,10 @@ services:
       - KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
 
       # -------- Listeners --------
-      - KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
-      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092
-      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      - KAFKA_LISTENERS=PLAINTEXT://:29092,PLAINTEXT_HOST://:9092,CONTROLLER://:9093
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
       - KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER
 
       # -------- Internal topics (required) --------
@@ -52,6 +53,13 @@ services:
 
       # -------- KRaft cluster ID (REQUIRED) --------
       - CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk
+
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
 
     volumes:
       - kafka_data:/var/lib/kafka/data
@@ -63,22 +71,26 @@ services:
     image: confluentinc/cp-kafka:7.5.0
     container_name: synaptic-kafka-init
     depends_on:
-      - kafka
-    entrypoint: ["/bin/sh", "-c"]
-    command: |
-      "
-      # Wait for Kafka to be ready
-      while ! nc -z kafka 9092; do
-        echo 'Waiting for Kafka to be ready...'
-        sleep 2
-      done
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        i=0
+        until kafka-topics --bootstrap-server kafka:29092 --list >/dev/null 2>&1; do
+          i=$$((i + 1))
+          if [ "$$i" -ge 30 ]; then
+            echo 'Timed out waiting for Kafka metadata readiness.' >&2
+            exit 1
+          fi
+          echo 'Waiting for Kafka broker readiness...'
+          sleep 2
+        done
 
-      # Create topics
-      kafka-topics --create --topic raw-documents --bootstrap-server kafka:9092 --partitions 1 --replication-factor 1
-      kafka-topics --create --topic extracted-triples --bootstrap-server kafka:9092 --partitions 1 --replication-factor 1
+        kafka-topics --create --if-not-exists --topic raw-documents --bootstrap-server kafka:29092 --partitions 3 --replication-factor 1
+        kafka-topics --create --if-not-exists --topic extracted-triples --bootstrap-server kafka:29092 --partitions 3 --replication-factor 1
 
-      echo 'Kafka topics created successfully.'
-      "
+        echo 'Kafka topics initialized successfully.'
     networks:
       - synaptic-net
   # -------------------- KAFKA UI --------------------
@@ -90,10 +102,11 @@ services:
 
     environment:
       - KAFKA_CLUSTERS_0_NAME=synaptic-cluster
-      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:9092
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:29092
 
     depends_on:
-      - kafka
+      kafka:
+        condition: service_healthy
 
     networks:
       - synaptic-net

@@ -1,7 +1,6 @@
 package kafka
 
 import (
-	"log"
 	"os"
 	"strings"
 	"time"
@@ -18,16 +17,37 @@ type Config struct {
 	Dialer             *kafka.Dialer
 }
 
-func getEnv(key string) string {
-	val := os.Getenv(key)
-	if val == "" {
-		log.Fatalf("missing required env variable: %s", key)
+func firstEnv(fallback string, keys ...string) string {
+	for _, key := range keys {
+		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
+			return val
+		}
 	}
-	return val
+	return fallback
 }
 
 func LoadConfig() *Config {
-	brokers := strings.Split(getEnv("KAFKA_BROKERS"), ",")
+	rawBrokers := firstEnv("localhost:9092", "KAFKA_BROKERS")
+	parts := strings.Split(rawBrokers, ",")
+	brokers := make([]string, 0, len(parts))
+	for _, b := range parts {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			brokers = append(brokers, trimmed)
+		}
+	}
+	if len(brokers) == 0 {
+		brokers = []string{"localhost:9092"}
+	}
+
+	rawGroup := firstEnv("synaptic-raw-group", "RAW_CONSUMER_GROUP", "KAFKA_GROUP_ID")
+	graphGroup := firstEnv("", "GRAPH_CONSUMER_GROUP")
+	if graphGroup == "" {
+		if base := strings.TrimSpace(os.Getenv("KAFKA_GROUP_ID")); base != "" {
+			graphGroup = base + "-graph"
+		} else {
+			graphGroup = "synaptic-graph-group"
+		}
+	}
 
 	dialer := &kafka.Dialer{
 		Timeout:   10 * time.Second,
@@ -36,10 +56,10 @@ func LoadConfig() *Config {
 
 	return &Config{
 		Brokers:            brokers,
-		RawTopic:           getEnv("RAW_TOPIC"),
-		ExtractedTopic:     getEnv("EXTRACTED_TOPIC"),
-		ConsumerGroupRaw:   getEnv("RAW_CONSUMER_GROUP"),
-		ConsumerGroupGraph: getEnv("GRAPH_CONSUMER_GROUP"),
+		RawTopic:           firstEnv("raw-documents", "RAW_TOPIC", "KAFKA_RAW_TOPIC"),
+		ExtractedTopic:     firstEnv("extracted-triples", "EXTRACTED_TOPIC", "KAFKA_TRIPLE_TOPIC"),
+		ConsumerGroupRaw:   rawGroup,
+		ConsumerGroupGraph: graphGroup,
 		Dialer:             dialer,
 	}
 }
