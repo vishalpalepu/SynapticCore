@@ -15,12 +15,6 @@ type Writer struct {
 	Logger *log.Logger
 }
 
-// OLD APPROACH OF USING ONLY THE SINGLE KAFKA TOPIC WHERE THE NEO4J CALLS HAPPEN FOR EACH CHUNK
-// WE MODIFY IT SO THAT THE KAFKA TOPIC WILL SEND THE DATA IN BATCHES (LIKE 10 CHUNKS WITH THEIR NODES AND RELS)
-// AND THEN WE WILL PERFORM BATCH MERGE USING UNWIND IN NEO4J WHICH IS MUCH FASTER THAN SINGLE MERGE
-
-// NEW APPROACH IS TO SEND THE DATA IN BATCHES (LIKE 10 CHUNKS WITH THEIR NODES AND RELS)
-
 func (w *Writer) WriteDocumentPackage(ctx context.Context, pkg *extractor.DocumentPackage) error {
 	session := w.Driver.NewSession(ctx, neo4j.SessionConfig{
 		AccessMode: neo4j.AccessModeWrite,
@@ -157,9 +151,7 @@ func batchChunkLinks(chunks []extractor.Chunk) []map[string]any {
 	return out
 }
 
-// OLD APPROACH
-// WRAPPER FOR HAVING A ROLLBACK IN CASE OF ERROR
-// TO SUPPORT TRANSACTIONAL INTEGRITY (to incase anyone fails everything is rolled back)
+// WriteExtractionOptimized writes a single chunk and its graph items in one transaction.
 func (w *Writer) WriteExtractionOptimized(ctx context.Context, docID string, chunk extractor.Chunk, result *extractor.GraphResult) error {
 
 	session := w.Driver.NewSession(ctx, neo4j.SessionConfig{
@@ -182,7 +174,6 @@ func (w *Writer) WriteExtractionOptimized(ctx context.Context, docID string, chu
 			return nil, err
 		}
 
-		// 2. Batch nodes (grouped by label)
 		groupedNodes := groupNodesByLabel(result.Nodes)
 
 		for label, nodes := range groupedNodes {
@@ -196,7 +187,7 @@ func (w *Writer) WriteExtractionOptimized(ctx context.Context, docID string, chu
 				return nil, err
 			}
 		}
-		// 3. Relationships (grouped by type + labels)
+
 		groupedRels := groupRelationshipsAdvanced(result.Relationships)
 
 		for key, rels := range groupedRels {
@@ -224,7 +215,6 @@ func (w *Writer) WriteExtractionOptimized(ctx context.Context, docID string, chu
 	return err
 }
 
-// To Write the user data into Neo4j(actual data)
 func (w *Writer) writeChunk(ctx context.Context, tx neo4j.ManagedTransaction, docID string, chunk extractor.Chunk) error {
 
 	query := `
@@ -279,10 +269,7 @@ MERGE (prev)-[:NEXT_CHUNK]->(curr)
 	return nil
 }
 
-// BATCH NODE MERGE (UNWIND + LOCK)
-
-// what it does is based on a single label multiple Nodes will be created ans shown below and x._lock is for atomicity
-// to avoid race conditions
+// _lock serializes concurrent MERGE updates on shared nodes within a batch.
 func (w *Writer) batchMergeNodesByLabel(ctx context.Context, tx neo4j.ManagedTransaction, label string, nodes []extractor.Node) error {
 	query := fmt.Sprintf(`
 UNWIND $nodes AS n
@@ -305,7 +292,6 @@ REMOVE x._lock
 	return err
 }
 
-// it is much faster than batchMergeRelationships Method
 func (w *Writer) batchMergeRelationshipsWithLabels(ctx context.Context, tx neo4j.ManagedTransaction, key relGroupKey, rels []extractor.Relationship) error {
 
 	query := fmt.Sprintf(`
@@ -335,7 +321,7 @@ REMOVE rel._lock
 	return err
 }
 
-// nodesToMap flatten the MetaData (neo4j is not going to do it itself)
+// Flatten node metadata so Cypher UNWIND can bind top-level properties.
 func nodesToMap(nodes []extractor.Node) []map[string]any {
 	out := make([]map[string]any, 0, len(nodes))
 
@@ -362,8 +348,7 @@ type relGroupKey struct {
 	TargetLabel string
 }
 
-// group the relations based on the Type + sourceLabel + TargetLabel
-// as the Neo4j is not suitable fro dynamic naming(i donno the name but its like $(r.source_label) is not allowed )
+// Group relationships by (type, source label, target label) because Cypher cannot parameterize labels or rel types.
 func groupRelationshipsAdvanced(rels []extractor.Relationship) map[relGroupKey][]extractor.Relationship {
 
 	out := make(map[relGroupKey][]extractor.Relationship)
@@ -403,8 +388,6 @@ func relsToMap(rels []extractor.Relationship) []map[string]any {
 	return out
 }
 
-//====================NO USE FUNCTIONS =======================
-
 func (w *Writer) WriteExtraction(ctx context.Context, docID string, chunk extractor.Chunk, result *extractor.GraphResult) error {
 
 	session := w.Driver.NewSession(ctx, neo4j.SessionConfig{
@@ -436,9 +419,6 @@ func (w *Writer) WriteExtraction(ctx context.Context, docID string, chunk extrac
 	return err
 }
 
-// this mergeNode does a DB call for each Node but the Kafka will send the data in huge size which will cost a lot of latency
-// also not applied the locks aswell
-// created new methods for Writer to be able to solve these problems below
 func (w *Writer) mergeNode(ctx context.Context, tx neo4j.ManagedTransaction, n extractor.Node) error {
 	query := fmt.Sprintf(`
 MERGE (x:%s {uid: $uid})
@@ -469,7 +449,6 @@ SET x.name = $name,
 	return nil
 }
 
-// this create relationship one by one which make a lot of DB calls to avoid we can perform batch tarnsactions
 func (w *Writer) mergeRelationship(ctx context.Context, tx neo4j.ManagedTransaction, r extractor.Relationship) error {
 
 	query := fmt.Sprintf(`
@@ -503,7 +482,6 @@ SET rel += $props,
 	return nil
 }
 
-// much faster than mergeRelationship slower than batchMergeRelationshipsWithLabels
 func (w *Writer) batchMergeRelationships(ctx context.Context, tx neo4j.ManagedTransaction, relType string, rels []extractor.Relationship) error {
 
 	query := fmt.Sprintf(`
@@ -511,7 +489,7 @@ UNWIND $rels AS r
 MATCH (a:$(r.source_label) {uid: r.source_uid})
 MATCH (b:$(r.target_label) {uid: r.target_uid})
 MERGE (a)-[rel:%s {uid: r.uid}]->(b)
-SET rel._lock = true // Manual write lock to prevent Lost Updates
+SET rel._lock = true
 WITH rel, r
 SET rel += r.properties,
     rel.source_id = r.source_id,
@@ -527,7 +505,6 @@ REMOVE rel._lock`, relType)
 	return err
 }
 
-// groups Nodes based on Label for batch transaction
 func groupNodesByLabel(nodes []extractor.Node) map[string][]extractor.Node {
 	out := make(map[string][]extractor.Node)
 
@@ -538,7 +515,6 @@ func groupNodesByLabel(nodes []extractor.Node) map[string][]extractor.Node {
 	return out
 }
 
-// groups relationships based on the types
 func groupRelationshipsByType(rels []extractor.Relationship) map[string][]extractor.Relationship {
 	out := make(map[string][]extractor.Relationship)
 

@@ -19,9 +19,6 @@ import (
 func TestFullPipeline(t *testing.T) {
 	ctx := context.Background()
 
-	// ========================
-	// 1. Load Ontology
-	// ========================
 	fullPath := "../../shared/docs/onthology-v1.yaml"
 	abs, _ := filepath.Abs(fullPath)
 	fmt.Println("ABS PATH:", abs)
@@ -30,24 +27,12 @@ func TestFullPipeline(t *testing.T) {
 		t.Fatalf("ontology load failed: %v", err)
 	}
 
-	// err = godotenv.Load()
-	// if err != nil {
-	// 	log.Println("Warning: .env file not found, falling back to system env")
-	// }
-
 	err = godotenv.Load()
 	if err != nil {
 		t.Fatalf("failed to load .env: %v", err)
 	}
 
-	// ========================
-	// 2. LLM Client (GROK)
-	// ========================
-	client := &extractor.HTTPLLMClient{
-		BaseURL: os.Getenv("LLM_BASE_URL"),
-		APIKey:  os.Getenv("LLM_API_KEY"),
-		Model:   os.Getenv("LLM_MODEL"),
-	}
+	client := extractor.NewHTTPLLMClientFromEnv()
 
 	transformer := &extractor.Transformer{
 		Schema:  schema,
@@ -55,9 +40,6 @@ func TestFullPipeline(t *testing.T) {
 		Limiter: limiter.NewTokenBucket(5, time.Hour.Seconds()),
 	}
 
-	// ========================
-	// 3. Neo4j
-	// ========================
 	uri := os.Getenv("NEO4J_URI")
 	if uri == "" {
 		uri = "bolt://localhost:7687"
@@ -85,16 +67,10 @@ func TestFullPipeline(t *testing.T) {
 		Logger: log.New(os.Stdout, "[TEST] ", log.LstdFlags),
 	}
 
-	// ========================
-	// 4. Input Document
-	// ========================
 	docID := "test-doc-001"
 	text := `
 A senior cardiologist at a metropolitan hospital had been studying patterns in post-surgical recovery among patients with chronic heart conditions. Over several months, she observed that individuals who adhered to structured rehabilitation programs tended to show more stable progress compared to those who did not.`
 
-	// ========================
-	// 5. Chunking
-	// ========================
 	chunks := extractor.ChuckText(docID, text, 20, 0.1)
 
 	pkg := &extractor.DocumentPackage{
@@ -102,9 +78,6 @@ A senior cardiologist at a metropolitan hospital had been studying patterns in p
 		Chunks: chunks,
 	}
 
-	// ========================
-	// 6. Extraction
-	// ========================
 	for _, chunk := range chunks {
 		res, err := transformer.ExtractChunkOptimized(ctx, chunk)
 		if err != nil {
@@ -115,17 +88,11 @@ A senior cardiologist at a metropolitan hospital had been studying patterns in p
 		pkg.Relationships = append(pkg.Relationships, res.Relationships...)
 	}
 
-	// ========================
-	// 7. Neo4j Write
-	// ========================
 	err = writer.WriteDocumentPackage(ctx, pkg)
 	if err != nil {
 		t.Fatalf("neo4j write failed: %v", err)
 	}
 
-	// ========================
-	// 8. Verification
-	// ========================
 	session := driver.NewSession(ctx, neo4j.SessionConfig{})
 	defer session.Close(ctx)
 

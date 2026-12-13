@@ -50,8 +50,8 @@ func (tb *TokenBucket) Acquire(ctx context.Context) error {
 		needed := 1 - tb.tokens
 		waitTime := time.Duration((needed / tb.refillRate) * float64(time.Second))
 
-		tb.mu.Unlock() // if not done the buckect will not be filled and no requests will be processed ever
-		//select is the sleeping mechanism until one of its cases are satisfied
+		// Unlock before sleeping so concurrent callers can refill and acquire tokens.
+		tb.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

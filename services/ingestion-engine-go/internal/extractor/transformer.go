@@ -1,13 +1,11 @@
 package extractor
 
-// ingestion orchestration
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,7 +18,8 @@ type LLMCLient interface {
 }
 
 type TokenLimiter interface {
-	Acquire(ctx context.Context) error // token from token bucket before LLM call will wait for a token to be provided
+	// Acquire blocks until a token is available or ctx is canceled.
+	Acquire(ctx context.Context) error
 }
 
 type Transformer struct {
@@ -52,8 +51,6 @@ func (t *Transformer) ExtractChunk(ctx context.Context, chunk Chunk) (*GraphResu
 	raw = cleanLLMOutput(raw)
 
 	var llmOut LLMExtractionResult
-	// In Go, json.Unmarshal is designed to work with byte slices ([]byte)
-	// rather than strings because bytes are the most "pure" form of data for transmission and storage.
 	if err := json.Unmarshal([]byte(raw), &llmOut); err != nil {
 		return nil, fmt.Errorf("invalid JSON from model: %w", err)
 	}
@@ -66,10 +63,8 @@ func (t *Transformer) ExtractChunk(ctx context.Context, chunk Chunk) (*GraphResu
 }
 
 func (t *Transformer) ExtractChunkOptimized(ctx context.Context, chunk Chunk) (*GraphResult, error) {
-
 	start := time.Now()
 
-	// 1. Rate limit
 	if t.Limiter != nil {
 		if err := t.Limiter.Acquire(ctx); err != nil {
 			return nil, err
@@ -77,18 +72,15 @@ func (t *Transformer) ExtractChunkOptimized(ctx context.Context, chunk Chunk) (*
 	}
 
 	systemPrompt := BuildSystemPrompt(t.Schema)
-
+	// Omit chunk/doc IDs so the LLM does not create Chunk or Document nodes.
 	userPrompt := fmt.Sprintf(
 		"Extract graph data from the following text.\n\nText:\n%s",
 		chunk.Text,
 	)
-	// to avoid LLM to Create the Chunk node and Document Node itself
 
-	// 2. Retry logic (LLM is unreliable)
-	// this the update we retry to call the LLM three times then give up if error occures we wait 500ms then 1000ms then 1500ms each call
+	// Retry transient LLM errors with linear backoff.
 	var raw string
 	var err error
-
 	for i := 0; i < 3; i++ {
 		raw, err = t.Client.Extract(ctx, systemPrompt, userPrompt)
 		if err == nil {
@@ -102,21 +94,16 @@ func (t *Transformer) ExtractChunkOptimized(ctx context.Context, chunk Chunk) (*
 
 	raw = cleanLLMOutput(raw)
 
-	// 3. Parse
 	var llmOut LLMExtractionResult
 	if err := json.Unmarshal([]byte(raw), &llmOut); err != nil {
 		return nil, fmt.Errorf("invalid JSON: %w", err)
 	}
 
-	// 4. Normalize + Build Graph + relLabel(added)
 	graph := normalizeExtractionOptimized(&llmOut, chunk)
-
-	// 5. Validate
 	if err := validateExtraction(graph, t.Schema); err != nil {
 		return nil, err
 	}
 
-	// 6. Observability (VERY IMPORTANT)
 	duration := time.Since(start)
 	fmt.Printf("Chunk %s processed in %v (nodes=%d rels=%d)\n",
 		chunk.ChunkID,
@@ -130,11 +117,10 @@ func (t *Transformer) ExtractChunkOptimized(ctx context.Context, chunk Chunk) (*
 
 func cleanLLMOutput(s string) string {
 	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "```json") // is LLM return the json in .md + json code format
-	s = strings.TrimPrefix(s, "```")     // if it in code format
+	s = strings.TrimPrefix(s, "```json")
+	s = strings.TrimPrefix(s, "```")
 	s = strings.TrimSpace(s)
-	s = strings.TrimSuffix(s, "```") // trailing code format
-	//removing all of the trailings
+	s = strings.TrimSuffix(s, "```")
 	return strings.TrimSpace(s)
 }
 
@@ -219,11 +205,10 @@ func normalizeExtraction(out *LLMExtractionResult, chunk Chunk) *GraphResult {
 	}
 }
 
-// For Optimized relationship Query
+// Derive endpoint UIDs from source/target labels so cross-chunk relationships resolve without node lookups.
 func normalizeExtractionOptimized(out *LLMExtractionResult, chunk Chunk) *GraphResult {
 	now := time.Now().UTC()
 	nodes := make([]Node, 0, len(out.Nodes))
-	// not using the nameToUID we can create the UID with the label and name itseld instead of the nodes UID
 
 	for _, n := range out.Nodes {
 		name := CanonicalName(n.Name)
@@ -355,8 +340,7 @@ func parseAllowedItems(block string) map[string]bool {
 
 func clampConfidence(c float64) float64 {
 	if c < 0 || c > 1 {
-		return 0.0 // follow the contract strictly
-
+		return 0.0
 	}
 	return c
 }
@@ -368,110 +352,69 @@ func parseTimePtr(s *string) *time.Time {
 
 	t, err := time.Parse(time.RFC3339, *s)
 	if err != nil {
-		return nil // or log error
+		return nil
 	}
 
 	return &t
 }
 
-//
-// HTTP CLIENTS WHICH ACTUALLY TALK TO LLM
+var defaultHTTPClient = &http.Client{
+	Timeout: 360 * time.Second,
+}
 
+// HTTPLLMClient calls any local or cloud OpenAI-compatible chat-completions API.
 type HTTPLLMClient struct {
-	BaseURL string
-	APIKey  string
-	Model   string
+	BaseURL    string
+	APIKey     string
+	Model      string
+	HTTPClient *http.Client
 }
 
-const (
-	// DefaultOllamaBaseURL is the default local Ollama OpenAI-compatible base URL.
-	DefaultOllamaBaseURL = "http://localhost:11434/v1"
-	// LocalModelGemma4 is the local Gemma 4 Ollama model tag.
-	LocalModelGemma4 = "gemma4:e4b"
-	// LocalModelQwen25VL is the local Qwen 2.5 VL Ollama model tag.
-	LocalModelQwen25VL = "qwen2.5vl:3b"
-)
-
-func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
-}
-
-// NewLocalOllamaClient returns an HTTPLLMClient implementing LLMCLient for a local Ollama model.
-// If baseURL is empty or non-local, it defaults to OLLAMA_BASE_URL or DefaultOllamaBaseURL.
-func NewLocalOllamaClient(model string, baseURL ...string) *HTTPLLMClient {
-	rawURL := ""
-	if len(baseURL) > 0 {
-		rawURL = baseURL[0]
-	} else {
-		rawURL = os.Getenv("OLLAMA_BASE_URL")
-	}
+// NewHTTPLLMClientFromEnv configures an HTTPLLMClient from LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL.
+func NewHTTPLLMClientFromEnv() *HTTPLLMClient {
 	return &HTTPLLMClient{
-		BaseURL: resolveLocalOllamaBaseURL(rawURL),
-		Model:   model,
+		BaseURL: strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
+		APIKey:  strings.TrimSpace(os.Getenv("LLM_API_KEY")),
+		Model:   strings.TrimSpace(os.Getenv("LLM_MODEL")),
 	}
 }
 
-// NewGemma4Client returns an HTTPLLMClient implementing LLMCLient for the local gemma4:e4b model.
-func NewGemma4Client(baseURL ...string) *HTTPLLMClient {
-	return NewLocalOllamaClient(envOrDefault("LOCAL_MODEL_GEMMA4", LocalModelGemma4), baseURL...)
-}
-
-// NewQwen25VLClient returns an HTTPLLMClient implementing LLMCLient for the local qwen2.5vl:3b model.
-func NewQwen25VLClient(baseURL ...string) *HTTPLLMClient {
-	return NewLocalOllamaClient(envOrDefault("LOCAL_MODEL_QWEN25VL", LocalModelQwen25VL), baseURL...)
-}
-
-// Extract sends a chat-completions extraction request using the client's configured BaseURL, APIKey, and Model.
-// special for gemini api
+// Extract calls the configured chat-completions endpoint, falling back to LLM_* env vars when fields are unset.
 func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	return c.chatCompletions(ctx, c.BaseURL, c.APIKey, c.Model, systemPrompt, userPrompt)
-}
-
-// ExtractGemma4 extracts structured JSON using the local Ollama gemma4:e4b model.
-func (c *HTTPLLMClient) ExtractGemma4(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	return c.extractLocal(ctx, envOrDefault("LOCAL_MODEL_GEMMA4", LocalModelGemma4), systemPrompt, userPrompt)
-}
-
-// ExtractQwen25VL extracts structured JSON using the local Ollama qwen2.5vl:3b model.
-func (c *HTTPLLMClient) ExtractQwen25VL(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	return c.extractLocal(ctx, envOrDefault("LOCAL_MODEL_QWEN25VL", LocalModelQwen25VL), systemPrompt, userPrompt)
-}
-
-func (c *HTTPLLMClient) extractLocal(ctx context.Context, model, systemPrompt, userPrompt string) (string, error) {
-	// Never forward a remote API endpoint or cloud API key to a local model call.
-	rawURL := c.BaseURL
-	if strings.TrimSpace(rawURL) == "" {
-		rawURL = os.Getenv("OLLAMA_BASE_URL")
+	if c == nil {
+		return "", fmt.Errorf("llm client is nil")
 	}
-	baseURL := resolveLocalOllamaBaseURL(rawURL)
-	return c.chatCompletions(ctx, baseURL, "", model, systemPrompt, userPrompt)
-}
 
-func (c *HTTPLLMClient) chatCompletions(ctx context.Context, baseURL, apiKey, model, systemPrompt, userPrompt string) (string, error) {
-	if strings.TrimSpace(baseURL) == "" {
-		return "", fmt.Errorf("base URL is required")
+	baseURL := strings.TrimSpace(c.BaseURL)
+	apiKey := strings.TrimSpace(c.APIKey)
+	model := strings.TrimSpace(c.Model)
+
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
+		// Only inherit LLM_API_KEY with LLM_BASE_URL so credentials never leak to an explicit BaseURL.
+		if apiKey == "" {
+			apiKey = strings.TrimSpace(os.Getenv("LLM_API_KEY"))
+		}
 	}
-	if strings.TrimSpace(model) == "" {
-		return "", fmt.Errorf("model is required")
+	if model == "" {
+		model = strings.TrimSpace(os.Getenv("LLM_MODEL"))
+	}
+
+	endpoint, err := resolveChatCompletionsEndpoint(baseURL)
+	if err != nil {
+		return "", err
+	}
+	if model == "" {
+		return "", fmt.Errorf("model is required (set Model or LLM_MODEL)")
 	}
 
 	payload := map[string]any{
 		"model": model,
 		"messages": []map[string]string{
-			{
-				"role":    "system",
-				"content": systemPrompt,
-			},
-			{
-				"role":    "user",
-				"content": userPrompt,
-			},
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
 		},
 		"temperature": 0.0,
-		// optional but useful (model dependent)
 		"response_format": map[string]string{
 			"type": "json_object",
 		},
@@ -482,15 +425,7 @@ func (c *HTTPLLMClient) chatCompletions(ctx context.Context, baseURL, apiKey, mo
 		return "", fmt.Errorf("marshal error: %w", err)
 	}
 
-	// Use BaseURL instead of hardcoding
-	endpoint := strings.TrimRight(baseURL, "/") + "/chat/completions"
-
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPost,
-		endpoint,
-		bytes.NewReader(body),
-	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("request creation failed: %w", err)
 	}
@@ -500,8 +435,9 @@ func (c *HTTPLLMClient) chatCompletions(ctx context.Context, baseURL, apiKey, mo
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
-	httpClient := &http.Client{
-		Timeout: 360 * time.Second,
+	httpClient := c.HTTPClient
+	if httpClient == nil {
+		httpClient = defaultHTTPClient
 	}
 
 	resp, err := httpClient.Do(req)
@@ -530,7 +466,6 @@ func (c *HTTPLLMClient) chatCompletions(ctx context.Context, baseURL, apiKey, mo
 	if err := json.Unmarshal(respBody, &result); err != nil {
 		return "", fmt.Errorf("json decode failed: %w | raw: %s", err, string(respBody))
 	}
-
 	if len(result.Choices) == 0 {
 		return "", fmt.Errorf("empty response | raw: %s", string(respBody))
 	}
@@ -543,34 +478,26 @@ func (c *HTTPLLMClient) chatCompletions(ctx context.Context, baseURL, apiKey, mo
 	return content, nil
 }
 
-func resolveLocalOllamaBaseURL(raw string) string {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+func resolveChatCompletionsEndpoint(rawBaseURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawBaseURL)
 	if trimmed == "" {
-		return DefaultOllamaBaseURL
+		return "", fmt.Errorf("base URL is required (set BaseURL or LLM_BASE_URL)")
 	}
 
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" || !isLocalEndpoint(parsed) {
-		return DefaultOllamaBaseURL
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", fmt.Errorf("invalid base URL %q", rawBaseURL)
 	}
 
-	path := strings.TrimSuffix(strings.TrimRight(parsed.Path, "/"), "/chat/completions")
-	if path == "" {
-		path = "/v1"
+	path := strings.TrimRight(parsed.Path, "/")
+	if !strings.HasSuffix(path, "/chat/completions") {
+		// Ollama serves its OpenAI-compatible API under /v1 rather than /.
+		if parsed.Port() == "11434" && path == "" {
+			path = "/v1"
+		}
+		path += "/chat/completions"
 	}
 	parsed.Path = path
-	return strings.TrimRight(parsed.String(), "/")
-}
 
-func isLocalEndpoint(u *url.URL) bool {
-	if u.Port() == "11434" {
-		return true
-	}
-	host := strings.ToLower(u.Hostname())
-	switch host {
-	case "localhost", "ollama", "host.docker.internal":
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+	return parsed.String(), nil
 }

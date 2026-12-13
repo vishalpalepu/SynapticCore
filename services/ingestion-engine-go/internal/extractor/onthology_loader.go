@@ -24,8 +24,8 @@ type SchemaContract struct {
 	NodeDetails         string
 	RelationshipDetails string
 	MetadataDetails     string
-	AllowedLabels       map[string]bool // Pre-computed for speed
-	AllowedRels         map[string]bool // Pre-computed for speed
+	AllowedLabels       map[string]bool
+	AllowedRels         map[string]bool
 }
 
 func LoadOnthology(path string) (*SchemaContract, error) {
@@ -43,7 +43,6 @@ func LoadOnthology(path string) (*SchemaContract, error) {
 	var rels strings.Builder
 	var meta strings.Builder
 
-	// Nodes + Fields
 	for name, def := range raw.Nodes {
 		nodes.WriteString(fmt.Sprintf("- %s: %s\n", name, def.Description))
 
@@ -52,12 +51,10 @@ func LoadOnthology(path string) (*SchemaContract, error) {
 		}
 	}
 
-	// Relationships
 	for name, desc := range raw.Relationships {
 		rels.WriteString((fmt.Sprintf("- %s: %s\n", name, desc)))
 	}
 
-	// MetaData
 	for name, desc := range raw.MetadataSchema {
 		meta.WriteString(fmt.Sprintf("- %s: %s\n", name, desc))
 	}

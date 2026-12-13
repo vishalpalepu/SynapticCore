@@ -12,7 +12,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-type ExtractorWorker struct { // i want to know what it is i forgot ?
+type ExtractorWorker struct {
 	Reader         *kafka.Reader
 	TripleProducer *kafka.Writer
 	Transformer    *extractor.Transformer
@@ -36,15 +36,13 @@ func (w *ExtractorWorker) processMessage(ctx context.Context, msg kafka.Message)
 		TIngest: time.Now().UTC(),
 	}
 
-	// parallel extraction of triples from chunks
-
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
-	// LIMIT chunk concurrency to avoid overwhelming the system
-	g.SetLimit(1) // 1 because it needs to be sequential as the next chunk has 10% of previous chunk, if we do in parallel then it will create duplicate triples
+	// Process chunks sequentially so 10% overlap does not yield duplicate triples.
+	g.SetLimit(1)
 
 	for _, chunk := range chunks {
-		chunk := chunk // capture range variable
+		chunk := chunk
 
 		g.Go(func() error {
 			res, err := w.Transformer.ExtractChunkOptimized(gctx, chunk)
@@ -65,7 +63,6 @@ func (w *ExtractorWorker) processMessage(ctx context.Context, msg kafka.Message)
 		return err
 	}
 
-	//place it in topic 2
 	val, err := json.Marshal(pkg)
 	if err != nil {
 		return err

@@ -14,7 +14,7 @@ func (w *Writer) InitializeSchema(ctx context.Context) error {
 	})
 	defer session.Close(ctx)
 
-	// Primary approach: APOC (single DB call)
+	// Prefer single-call APOC batching; fall back to individual statements if unavailable.
 	apocQuery := `
 	CALL apoc.cypher.runMany("
 	CREATE CONSTRAINT entity_uid IF NOT EXISTS FOR (n:Entity) REQUIRE n.uid IS UNIQUE;
@@ -30,17 +30,15 @@ func (w *Writer) InitializeSchema(ctx context.Context) error {
 	", {})
 	`
 
-	// Try APOC first
 	_, err := session.ExecuteWrite(ctx, func(tx neo4j.ManagedTransaction) (any, error) {
 		_, err := tx.Run(ctx, apocQuery, nil)
 		return nil, err
 	})
 
 	if err == nil {
-		return nil // success with APOC
+		return nil
 	}
 
-	// Fallback: no APOC → run in single transaction loop
 	commands := []string{
 		"CREATE CONSTRAINT entity_uid IF NOT EXISTS FOR (n:Entity) REQUIRE n.uid IS UNIQUE",
 		"CREATE CONSTRAINT event_uid IF NOT EXISTS FOR (n:Event) REQUIRE n.uid IS UNIQUE",

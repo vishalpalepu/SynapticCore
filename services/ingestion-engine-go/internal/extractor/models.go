@@ -2,7 +2,7 @@ package extractor
 
 import "time"
 
-// 1. LLM OUTPUT MODELS
+// LLM output models (UIDs and ingestion metadata are system-generated).
 
 type LLMMetadata struct {
 	Confidence float64 `json:"confidence"`
@@ -10,7 +10,6 @@ type LLMMetadata struct {
 	TInvalid   *string `json:"t_invalid,omitempty"`
 }
 
-// Node from LLM no UID
 type LLMNode struct {
 	Name       string                 `json:"name"`
 	Label      string                 `json:"label"`
@@ -18,7 +17,6 @@ type LLMNode struct {
 	Metadata   LLMMetadata            `json:"metadata"`
 }
 
-// Relationship from LLM no UID(i will generate it) (uses names to connect to node not UID)
 type LLMRelationship struct {
 	Type        string                 `json:"type"`
 	SourceName  string                 `json:"source_name"`
@@ -34,8 +32,8 @@ type LLMExtractionResult struct {
 	Relationships []LLMRelationship `json:"relationships"`
 }
 
-//2. INTERNAL NODES (AFTER TRANSFORMATION)
-//Full MetaData (system + LLM)
+// Internal graph models ready for Neo4j persistence.
+
 type Metadata struct {
 	UID        string     `json:"uid"`
 	SourceID   string     `json:"source_id"`
@@ -45,16 +43,14 @@ type Metadata struct {
 	TIngest    time.Time  `json:"t_ingest"`
 }
 
-// Node (ready for Neo4j)
 type Node struct {
-	UID        string                 `json:"uid"` //uid is mainly used to avoid duplication
+	UID        string                 `json:"uid"`
 	Name       string                 `json:"name"`
 	Label      string                 `json:"label"`
 	Properties map[string]interface{} `json:"properties"`
 	Metadata   Metadata               `json:"metadata"`
 }
 
-//Final Relationship (UID based linking)
 type Relationship struct {
 	Type        string                 `json:"type"`
 	SourceName  string                 `json:"source_name"`
@@ -68,13 +64,11 @@ type Relationship struct {
 	Metadata    Metadata               `json:"metadata"`
 }
 
-// Final Graph Result
 type GraphResult struct {
 	Nodes         []Node
 	Relationships []Relationship
 }
 
-//3. CHUNK MODEL (INPUT PIPELINE)
 type Chunk struct {
 	DocID      string
 	ChunkID    string

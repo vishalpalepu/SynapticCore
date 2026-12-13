@@ -53,27 +53,46 @@ func newMockOpenAIServer(t *testing.T, responseContent string, statusCode int, c
 	}))
 }
 
-func TestExtractLocalMethods(t *testing.T) {
+func TestExtractLocalAndCloudFromEnv(t *testing.T) {
 	const sampleJSON = `{"nodes":[{"name":"Alice","label":"Entity","metadata":{"confidence":0.95}}],"relationships":[]}`
 
 	cases := []struct {
-		name      string
-		wantModel string
-		invoke    func(c *HTTPLLMClient, ctx context.Context, sys, usr string) (string, error)
-		newClient func(baseURL ...string) *HTTPLLMClient
+		name     string
+		basePath string
+		apiKey   string
+		model    string
+		wantPath string
+		wantAuth string
 	}{
 		{
-			name:      "gemma4",
-			wantModel: LocalModelGemma4,
-			invoke:    (*HTTPLLMClient).ExtractGemma4,
-			newClient: NewGemma4Client,
+			name:     "local_gemma4",
+			basePath: "/v1",
+			apiKey:   "",
+			model:    "gemma4:e4b",
+			wantPath: "/v1/chat/completions",
+			wantAuth: "",
 		},
 		{
-			name:      "qwen25vl",
-			wantModel: LocalModelQwen25VL,
-			invoke:    (*HTTPLLMClient).ExtractQwen25VL,
-			newClient: NewQwen25VLClient,
+			name:     "local_qwen25vl",
+			basePath: "/v1",
+			apiKey:   "ollama",
+			model:    "qwen2.5vl:3b",
+			wantPath: "/v1/chat/completions",
+			wantAuth: "Bearer ollama",
 		},
+		{
+			name:     "cloud_gemini",
+			basePath: "/v1beta/openai",
+			apiKey:   "cloud-secret",
+			model:    "gemini-2.5-flash",
+			wantPath: "/v1beta/openai/chat/completions",
+			wantAuth: "Bearer cloud-secret",
+		},
+	}
+
+	schema := &SchemaContract{
+		AllowedLabels: map[string]bool{"Entity": true},
+		AllowedRels:   map[string]bool{"ASSOCIATED_WITH": true},
 	}
 
 	for _, tc := range cases {
@@ -82,54 +101,46 @@ func TestExtractLocalMethods(t *testing.T) {
 			srv := newMockOpenAIServer(t, "  "+sampleJSON+"  ", http.StatusOK, &captured)
 			defer srv.Close()
 
-			// 1. Direct method call on HTTPLLMClient with cloud credentials must not forward API key
-			client := &HTTPLLMClient{
-				BaseURL: srv.URL,
-				APIKey:  "secret-cloud-key",
-				Model:   "gemini-2.5-flash",
-			}
-			got, err := tc.invoke(client, context.Background(), "sys-prompt", "user-prompt")
-			if err != nil {
-				t.Fatalf("local extract failed: %v", err)
-			}
-			if got != sampleJSON {
-				t.Fatalf("unexpected content: got %q want %q", got, sampleJSON)
+			t.Setenv("LLM_BASE_URL", srv.URL+tc.basePath)
+			t.Setenv("LLM_API_KEY", tc.apiKey)
+			t.Setenv("LLM_MODEL", tc.model)
+
+			// Verify both NewHTTPLLMClientFromEnv and a zero-value client pick up env config.
+			clients := []*HTTPLLMClient{
+				NewHTTPLLMClientFromEnv(),
+				{},
 			}
 
-			// 2. Constructor helper implementing LLMCLient with Transformer
-			var llmClient LLMCLient = tc.newClient(srv.URL + "/v1")
-			schema := &SchemaContract{
-				AllowedLabels: map[string]bool{"Entity": true},
-				AllowedRels:   map[string]bool{"ASSOCIATED_WITH": true},
-			}
-			transformer := &Transformer{
-				Schema: schema,
-				Client: llmClient,
-			}
-			graph, err := transformer.ExtractChunkOptimized(context.Background(), Chunk{
-				DocID:   "doc-1",
-				ChunkID: "doc-1-chunk-0",
-				Text:    "Alice works on SynapticCore.",
-			})
-			if err != nil {
-				t.Fatalf("ExtractChunkOptimized failed: %v", err)
-			}
-			if len(graph.Nodes) != 1 || graph.Nodes[0].Name != "Alice" {
-				t.Fatalf("unexpected graph nodes: %+v", graph.Nodes)
+			for i, client := range clients {
+				transformer := &Transformer{
+					Schema: schema,
+					Client: client,
+				}
+				graph, err := transformer.ExtractChunkOptimized(context.Background(), Chunk{
+					DocID:   "doc-1",
+					ChunkID: "doc-1-chunk-0",
+					Text:    "Alice works on SynapticCore.",
+				})
+				if err != nil {
+					t.Fatalf("client[%d] ExtractChunkOptimized failed: %v", i, err)
+				}
+				if len(graph.Nodes) != 1 || graph.Nodes[0].Name != "Alice" {
+					t.Fatalf("client[%d] unexpected graph nodes: %+v", i, graph.Nodes)
+				}
 			}
 
 			if len(captured) != 2 {
 				t.Fatalf("expected 2 requests, got %d", len(captured))
 			}
 			for i, req := range captured {
-				if req.Path != "/v1/chat/completions" {
-					t.Errorf("req[%d] path = %q, want /v1/chat/completions", i, req.Path)
+				if req.Path != tc.wantPath {
+					t.Errorf("req[%d] path = %q, want %q", i, req.Path, tc.wantPath)
 				}
-				if req.Authorization != "" {
-					t.Errorf("req[%d] authorization = %q, want empty", i, req.Authorization)
+				if req.Authorization != tc.wantAuth {
+					t.Errorf("req[%d] authorization = %q, want %q", i, req.Authorization, tc.wantAuth)
 				}
-				if req.Body.Model != tc.wantModel {
-					t.Errorf("req[%d] model = %q, want %q", i, req.Body.Model, tc.wantModel)
+				if req.Body.Model != tc.model {
+					t.Errorf("req[%d] model = %q, want %q", i, req.Body.Model, tc.model)
 				}
 				if req.Body.ResponseFormat["type"] != "json_object" {
 					t.Errorf("req[%d] response_format = %+v, want json_object", i, req.Body.ResponseFormat)
@@ -142,32 +153,84 @@ func TestExtractLocalMethods(t *testing.T) {
 	}
 }
 
-func TestResolveLocalOllamaBaseURL(t *testing.T) {
+func TestHTTPLLMClientExplicitOverridesEnvWithoutLeakingKey(t *testing.T) {
+	var captured []capturedChatRequest
+	srv := newMockOpenAIServer(t, `{"nodes":[],"relationships":[]}`, http.StatusOK, &captured)
+	defer srv.Close()
+
+	t.Setenv("LLM_BASE_URL", "https://api.example.com/v1")
+	t.Setenv("LLM_API_KEY", "env-cloud-secret")
+	t.Setenv("LLM_MODEL", "env-model")
+
+	client := &HTTPLLMClient{
+		BaseURL: srv.URL + "/v1",
+		Model:   "explicit-local-model",
+	}
+
+	if _, err := client.Extract(context.Background(), "s", "u"); err != nil {
+		t.Fatalf("Extract failed: %v", err)
+	}
+	if len(captured) != 1 {
+		t.Fatalf("expected 1 request, got %d", len(captured))
+	}
+	if captured[0].Authorization != "" {
+		t.Fatalf("expected no leaked Authorization header, got %q", captured[0].Authorization)
+	}
+	if captured[0].Body.Model != "explicit-local-model" {
+		t.Fatalf("model = %q, want explicit-local-model", captured[0].Body.Model)
+	}
+}
+
+func TestResolveChatCompletionsEndpoint(t *testing.T) {
 	cases := []struct {
-		in   string
-		want string
+		in      string
+		want    string
+		wantErr bool
 	}{
-		{in: "", want: DefaultOllamaBaseURL},
-		{in: "   ", want: DefaultOllamaBaseURL},
-		{in: "http://localhost:11434", want: "http://localhost:11434/v1"},
-		{in: "http://localhost:11434/", want: "http://localhost:11434/v1"},
-		{in: "http://localhost:11434/v1", want: "http://localhost:11434/v1"},
-		{in: "http://localhost:11434/v1/chat/completions", want: "http://localhost:11434/v1"},
-		{in: "http://127.0.0.1:11434", want: "http://127.0.0.1:11434/v1"},
-		{in: "http://[::1]:11434", want: "http://[::1]:11434/v1"},
-		{in: "http://ollama:11434", want: "http://ollama:11434/v1"},
-		{in: "https://generativelanguage.googleapis.com/v1beta/openai", want: DefaultOllamaBaseURL},
-		{in: "https://api.x.ai/v1", want: DefaultOllamaBaseURL},
+		{in: "", wantErr: true},
+		{in: "   ", wantErr: true},
+		{in: "not-a-url", wantErr: true},
+		{in: "http://localhost:11434", want: "http://localhost:11434/v1/chat/completions"},
+		{in: "http://localhost:11434/", want: "http://localhost:11434/v1/chat/completions"},
+		{in: "http://localhost:11434/v1", want: "http://localhost:11434/v1/chat/completions"},
+		{in: "http://localhost:11434/v1/chat/completions", want: "http://localhost:11434/v1/chat/completions"},
+		{in: "http://127.0.0.1:11434", want: "http://127.0.0.1:11434/v1/chat/completions"},
+		{in: "http://[::1]:11434", want: "http://[::1]:11434/v1/chat/completions"},
+		{in: "http://ollama:11434", want: "http://ollama:11434/v1/chat/completions"},
+		{in: "http://localhost:1234/v1", want: "http://localhost:1234/v1/chat/completions"},
+		{in: "https://generativelanguage.googleapis.com/v1beta/openai", want: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"},
+		{in: "https://api.x.ai/v1/", want: "https://api.x.ai/v1/chat/completions"},
+		{in: "https://api.openai.com/v1/chat/completions", want: "https://api.openai.com/v1/chat/completions"},
+		{in: "https://example.com/openai?api-version=2024-02-01", want: "https://example.com/openai/chat/completions?api-version=2024-02-01"},
 	}
 
 	for _, tc := range cases {
-		if got := resolveLocalOllamaBaseURL(tc.in); got != tc.want {
-			t.Errorf("resolveLocalOllamaBaseURL(%q) = %q, want %q", tc.in, got, tc.want)
+		got, err := resolveChatCompletionsEndpoint(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("resolveChatCompletionsEndpoint(%q) expected error, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("resolveChatCompletionsEndpoint(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("resolveChatCompletionsEndpoint(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
 
 func TestHTTPLLMClientValidationAndErrors(t *testing.T) {
+	t.Setenv("LLM_BASE_URL", "")
+	t.Setenv("LLM_API_KEY", "")
+	t.Setenv("LLM_MODEL", "")
+
+	var nilClient *HTTPLLMClient
+	if _, err := nilClient.Extract(context.Background(), "s", "u"); err == nil || !strings.Contains(err.Error(), "nil") {
+		t.Fatalf("expected nil client error, got %v", err)
+	}
 	if _, err := (&HTTPLLMClient{Model: "m"}).Extract(context.Background(), "s", "u"); err == nil || !strings.Contains(err.Error(), "base URL") {
 		t.Fatalf("expected missing base URL error, got %v", err)
 	}
@@ -179,14 +242,14 @@ func TestHTTPLLMClientValidationAndErrors(t *testing.T) {
 	errSrv := newMockOpenAIServer(t, "", http.StatusInternalServerError, &captured)
 	defer errSrv.Close()
 
-	if _, err := NewGemma4Client(errSrv.URL).ExtractGemma4(context.Background(), "s", "u"); err == nil || !strings.Contains(err.Error(), "500") {
+	if _, err := (&HTTPLLMClient{BaseURL: errSrv.URL, Model: "m"}).Extract(context.Background(), "s", "u"); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("expected HTTP 500 error, got %v", err)
 	}
 
 	emptySrv := newMockOpenAIServer(t, "   ", http.StatusOK, &captured)
 	defer emptySrv.Close()
 
-	if _, err := NewQwen25VLClient(emptySrv.URL).ExtractQwen25VL(context.Background(), "s", "u"); err == nil || !strings.Contains(err.Error(), "empty content") {
+	if _, err := (&HTTPLLMClient{BaseURL: emptySrv.URL, Model: "m"}).Extract(context.Background(), "s", "u"); err == nil || !strings.Contains(err.Error(), "empty content") {
 		t.Fatalf("expected empty content error, got %v", err)
 	}
 }

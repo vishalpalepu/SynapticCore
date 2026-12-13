@@ -1,13 +1,3 @@
-/*
-TODO:extract onthology from the path
-convert yaml to go struct
-store what are trh available nodes its description , and fields
-illy with the relationship
-also the constraints and the meta data
-which should alway be present in the knowlege graph
-then creating a prompt for the Node and the realtionship in json format
-*/
-
 package extractor
 
 import (

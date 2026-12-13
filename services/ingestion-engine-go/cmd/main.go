@@ -13,14 +13,14 @@ import (
 	"ingestion-engine-go/internal/kafka"
 	"ingestion-engine-go/internal/limiter"
 
-	kafkago "github.com/segmentio/kafka-go" // kafkago is used to avoid naming conflict with "kafka-go" package in transformer.go
+	kafkago "github.com/segmentio/kafka-go" // Alias avoids conflict with internal/kafka.
 
 	"github.com/joho/godotenv"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 )
 
 func main() {
-	_ = godotenv.Load() // Load .env file if it exists
+	_ = godotenv.Load()
 
 	logger := log.New(os.Stdout, "ingestion-engine: ", log.LstdFlags|log.Lshortfile)
 
@@ -46,7 +46,7 @@ func main() {
 		onthologyPath = "../../shared/docs/onthology-v1.yaml"
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) //stops when ctrl+c (os.Interrupt) or kill command (syscall.SIGTERM) is sent
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	driver, err := neo4j.NewDriverWithContext(neo4jURI, neo4j.BasicAuth(neo4jUsername, neo4jPassword, ""))
@@ -72,12 +72,8 @@ func main() {
 		logger.Fatalf("Ontology Load Failed: %v", err)
 	}
 
-	llmClient := &extractor.HTTPLLMClient{
-		BaseURL: os.Getenv("LLM_BASE_URL"),
-		APIKey:  os.Getenv("LLM_API_KEY"),
-		Model:   os.Getenv("LLM_MODEL"),
-	}
-	// Token Bucket: Throttling client calls to prevent 429 API bans (5 calls/hour)
+	llmClient := extractor.NewHTTPLLMClientFromEnv()
+	// Cap LLM calls at 5/hour to avoid provider 429 rate limits.
 	rateLimter := limiter.NewTokenBucket(5, 5.0/3600.0)
 
 	transformer := &extractor.Transformer{
@@ -91,7 +87,7 @@ func main() {
 		GroupID:        kafkaCfg.ConsumerGroupRaw,
 		Topic:          kafkaCfg.RawTopic,
 		Dialer:         kafkaCfg.Dialer,
-		CommitInterval: 0, // Disable auto-commit to manage offsets manually after processing
+		CommitInterval: 0, // Commits happen manually after downstream processing succeeds.
 	})
 	defer rawReader.Close()
 
@@ -99,7 +95,7 @@ func main() {
 		Addr:         kafkago.TCP(kafkaCfg.Brokers...),
 		Topic:        kafkaCfg.ExtractedTopic,
 		Balancer:     &kafkago.Hash{},
-		RequiredAcks: kafkago.RequireAll, // Require all replicas to acknowledge write
+		RequiredAcks: kafkago.RequireAll,
 	}
 	defer tripleProducer.Close()
 
@@ -108,7 +104,7 @@ func main() {
 		GroupID:        kafkaCfg.ConsumerGroupGraph,
 		Topic:          kafkaCfg.ExtractedTopic,
 		Dialer:         kafkaCfg.Dialer,
-		CommitInterval: 0, // Disable auto-commit to manage offsets manually after processing
+		CommitInterval: 0,
 	})
 	defer tripleReader.Close()
 
@@ -117,7 +113,7 @@ func main() {
 		TripleProducer: tripleProducer,
 		Transformer:    transformer,
 		Logger:         logger,
-		WorkerCount:    4, // Number of concurrent workers for extraction
+		WorkerCount:    4,
 	}
 
 	graphWorker := &kafka.GraphWorker{
@@ -132,12 +128,12 @@ func main() {
 
 	go func() {
 		defer wg.Done()
-		extractorWorker.Start(ctx) // Blocks internally until ctx is cancelled
+		extractorWorker.Start(ctx)
 	}()
 
 	go func() {
 		defer wg.Done()
-		graphWorker.Start(ctx) // Blocks internally until ctx is cancelled
+		graphWorker.Start(ctx)
 	}()
 
 	logger.Println("SynapticCore pipeline is operational. Listening for streaming events...")

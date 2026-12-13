@@ -20,8 +20,7 @@ func ChuckText(docID, text string, approxTokensPerChunk int, overlapPercent floa
 		if content == "" {
 			return
 		}
-		fmt.Printf("Creating chunk %d with %d tokens\n", chunkIndex, currentTokens) // debug log to see the chunk creation and token count
-		// Creating single Chunk
+		fmt.Printf("Creating chunk %d with %d tokens\n", chunkIndex, currentTokens)
 		chunk := Chunk{
 			DocID:      docID,
 			ChunkID:    docID + "-chunk-" + itoa(chunkIndex),
@@ -30,14 +29,15 @@ func ChuckText(docID, text string, approxTokensPerChunk int, overlapPercent floa
 			Text:       content,
 			TokenCount: currentTokens,
 		}
-		chunks = append(chunks, chunk) // adding created chunk into the array
+		chunks = append(chunks, chunk)
 
-		chunkIndex++                                       // for the next chunk
-		overlaptext := getOverlap(content, overlapPercent) // to apply the condition of having 10% of previous chunk in the next chunk
+		chunkIndex++
+		// Carry trailing overlap into the next chunk for cross-boundary context.
+		overlaptext := getOverlap(content, overlapPercent)
 
-		current.Reset()                             // empty
-		current.WriteString(overlaptext)            // add at the top of next chunk
-		currentTokens = estimateTokens(overlaptext) // adding the tokens 10%
+		current.Reset()
+		current.WriteString(overlaptext)
+		currentTokens = estimateTokens(overlaptext)
 	}
 
 	for _, p := range paras {
@@ -64,7 +64,6 @@ func ChuckText(docID, text string, approxTokensPerChunk int, overlapPercent floa
 			continue
 		}
 
-		// if 10% or previous + tokens of current > limit create a chunk
 		if currentTokens+est > approxTokensPerChunk && currentTokens > 0 {
 			flush()
 		}
@@ -90,7 +89,7 @@ func getOverlap(text string, percent float64) string {
 	if len(text) == 0 || percent <= 0 {
 		return ""
 	}
-	size := int(float64(len(text)) * percent) // 10% of text len
+	size := int(float64(len(text)) * percent)
 	if size <= 0 {
 		return ""
 	}
