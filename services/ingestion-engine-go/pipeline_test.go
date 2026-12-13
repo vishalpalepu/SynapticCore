@@ -71,7 +71,8 @@ func TestFullPipeline(t *testing.T) {
 	text := `
 A senior cardiologist at a metropolitan hospital had been studying patterns in post-surgical recovery among patients with chronic heart conditions. Over several months, she observed that individuals who adhered to structured rehabilitation programs tended to show more stable progress compared to those who did not.`
 
-	chunks := extractor.ChuckText(docID, text, 20, 0.1)
+	chunkCfg := extractor.LoadChunkConfigFromEnv()
+	chunks := extractor.ChuckText(docID, text, chunkCfg.Tokens, chunkCfg.Overlap)
 
 	pkg := &extractor.DocumentPackage{
 		DocID:  docID,

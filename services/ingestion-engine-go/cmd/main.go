@@ -108,12 +108,15 @@ func main() {
 	})
 	defer tripleReader.Close()
 
+	chunkCfg := extractor.LoadChunkConfigFromEnv()
+
 	extractorWorker := &kafka.ExtractorWorker{
 		Reader:         rawReader,
 		TripleProducer: tripleProducer,
 		Transformer:    transformer,
 		Logger:         logger,
 		WorkerCount:    4,
+		ChunkConfig:    &chunkCfg,
 	}
 
 	graphWorker := &kafka.GraphWorker{

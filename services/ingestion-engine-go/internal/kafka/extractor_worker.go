@@ -18,6 +18,7 @@ type ExtractorWorker struct {
 	Transformer    *extractor.Transformer
 	Logger         *log.Logger
 	WorkerCount    int
+	ChunkConfig    *extractor.ChunkConfig
 }
 
 func (w *ExtractorWorker) Start(ctx context.Context) {
@@ -28,7 +29,11 @@ func (w *ExtractorWorker) processMessage(ctx context.Context, msg kafka.Message)
 	docID := string(msg.Key)
 	text := string(msg.Value)
 
-	chunks := extractor.ChuckText(docID, text, 1000, 0.1)
+	chunkCfg := extractor.LoadChunkConfigFromEnv()
+	if w.ChunkConfig != nil {
+		chunkCfg = *w.ChunkConfig
+	}
+	chunks := extractor.ChuckText(docID, text, chunkCfg.Tokens, chunkCfg.Overlap)
 
 	pkg := &extractor.DocumentPackage{
 		DocID:   docID,

@@ -424,12 +424,12 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 	if err != nil {
 		return "", fmt.Errorf("marshal error: %w", err)
 	}
-
+	//creating http request body NOT sending
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("request creation failed: %w", err)
 	}
-
+	//creating hhtp request header not sending it
 	req.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
@@ -439,7 +439,7 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 	if httpClient == nil {
 		httpClient = defaultHTTPClient
 	}
-
+	//sending the request
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("http request failed: %w", err)
