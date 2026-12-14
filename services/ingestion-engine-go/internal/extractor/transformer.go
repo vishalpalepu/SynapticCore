@@ -96,7 +96,7 @@ func (t *Transformer) ExtractChunkOptimized(ctx context.Context, chunk Chunk) (*
 
 	var llmOut LLMExtractionResult
 	if err := json.Unmarshal([]byte(raw), &llmOut); err != nil {
-		return nil, fmt.Errorf("invalid JSON: %w", err)
+		return nil, fmt.Errorf("invalid JSON (len=%d): %w", len(raw), err)
 	}
 
 	graph := normalizeExtractionOptimized(&llmOut, chunk)
@@ -121,82 +121,36 @@ func cleanLLMOutput(s string) string {
 	s = strings.TrimPrefix(s, "```")
 	s = strings.TrimSpace(s)
 	s = strings.TrimSuffix(s, "```")
-	return strings.TrimSpace(s)
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexByte(s, '{'); idx > 0 {
+		s = s[idx:]
+	}
+	return s
 }
 
 func normalizeExtraction(out *LLMExtractionResult, chunk Chunk) *GraphResult {
 	now := time.Now().UTC()
-	nodes := make([]Node, 0, len(out.Nodes))
-	nameToUID := make(map[string]string)
-
-	for _, n := range out.Nodes {
-		name := CanonicalName(n.Name)
-		label := SanitizeLabel(n.Label)
-
-		uid := MakeUID(label, name)
-
-		if n.Properties == nil {
-			n.Properties = map[string]any{}
-		}
-
-		n.Properties["canonical_name"] = name
-
-		node := Node{
-			Name:       name,
-			Label:      label,
-			UID:        uid,
-			Properties: n.Properties,
-			Metadata: Metadata{
-				UID:        uid,
-				SourceID:   chunk.ChunkID,
-				TIngest:    now,
-				Confidence: clampConfidence(n.Metadata.Confidence),
-				TValid:     parseTimePtr(n.Metadata.TValid),
-				TInvalid:   parseTimePtr(n.Metadata.TInvalid),
-			},
-		}
-		nodes = append(nodes, node)
-		nameToUID[name] = uid
-	}
+	nodes, byName := normalizeNodes(out.Nodes, chunk.ChunkID, now)
 
 	rels := make([]Relationship, 0, len(out.Relationships))
+	seenRelUIDs := make(map[string]bool)
 
 	for _, r := range out.Relationships {
 		srcName := CanonicalName(r.SourceName)
 		tarName := CanonicalName(r.TargetName)
 
-		srcUID := nameToUID[srcName]
-		tarUID := nameToUID[tarName]
-
-		if srcUID == "" || tarUID == "" {
+		srcNode, hasSrc := byName[NormalizeKey(srcName)]
+		tarNode, hasTar := byName[NormalizeKey(tarName)]
+		if !hasSrc || !hasTar {
 			continue
 		}
 
-		relType := SanitizeLabel(r.Type)
-		relBaseUID := srcUID + "|" + relType + "|" + tarUID
-		uid := MakeUID("relationship", relBaseUID)
-
-		if r.Properties == nil {
-			r.Properties = map[string]any{}
+		rel := buildRelationship(r, srcNode.Name, srcNode.Label, srcNode.UID, tarNode.Name, tarNode.Label, tarNode.UID, chunk.ChunkID, now)
+		if seenRelUIDs[rel.UID] {
+			continue
 		}
-
-		rels = append(rels, Relationship{
-			Type:       relType,
-			SourceName: srcName,
-			TargetName: tarName,
-			SourceUID:  srcUID,
-			TargetUID:  tarUID,
-			UID:        uid,
-			Properties: r.Properties,
-			Metadata: Metadata{
-				UID:        uid,
-				SourceID:   chunk.ChunkID,
-				TIngest:    now,
-				Confidence: clampConfidence(r.Metadata.Confidence),
-				TValid:     parseTimePtr(r.Metadata.TValid),
-				TInvalid:   parseTimePtr(r.Metadata.TInvalid),
-			},
-		})
+		seenRelUIDs[rel.UID] = true
+		rels = append(rels, rel)
 	}
 
 	return &GraphResult{
@@ -208,37 +162,15 @@ func normalizeExtraction(out *LLMExtractionResult, chunk Chunk) *GraphResult {
 // Derive endpoint UIDs from source/target labels so cross-chunk relationships resolve without node lookups.
 func normalizeExtractionOptimized(out *LLMExtractionResult, chunk Chunk) *GraphResult {
 	now := time.Now().UTC()
-	nodes := make([]Node, 0, len(out.Nodes))
+	nodes, byName := normalizeNodes(out.Nodes, chunk.ChunkID, now)
 
-	for _, n := range out.Nodes {
-		name := CanonicalName(n.Name)
-		label := SanitizeLabel(n.Label)
-
-		uid := MakeUID(label, name)
-
-		if n.Properties == nil {
-			n.Properties = map[string]any{}
-		}
-		n.Properties["canonical_name"] = name
-
-		node := Node{
-			Name:       name,
-			Label:      label,
-			UID:        uid,
-			Properties: n.Properties,
-			Metadata: Metadata{
-				UID:        uid,
-				SourceID:   chunk.ChunkID,
-				Confidence: clampConfidence(n.Metadata.Confidence),
-				TValid:     parseTimePtr(n.Metadata.TValid),
-				TInvalid:   parseTimePtr(n.Metadata.TInvalid),
-				TIngest:    now,
-			},
-		}
-		nodes = append(nodes, node)
+	seenNodeUIDs := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		seenNodeUIDs[n.UID] = true
 	}
 
 	rels := make([]Relationship, 0, len(out.Relationships))
+	seenRelUIDs := make(map[string]bool)
 
 	for _, r := range out.Relationships {
 		srcName := CanonicalName(r.SourceName)
@@ -246,40 +178,45 @@ func normalizeExtractionOptimized(out *LLMExtractionResult, chunk Chunk) *GraphR
 		srcLabel := SanitizeLabel(r.SourceLabel)
 		tarLabel := SanitizeLabel(r.TargetLabel)
 
+		if node, ok := byName[NormalizeKey(srcName)]; ok {
+			srcName = node.Name
+			if srcLabel == "" {
+				srcLabel = node.Label
+			}
+		}
+		if node, ok := byName[NormalizeKey(tarName)]; ok {
+			tarName = node.Name
+			if tarLabel == "" {
+				tarLabel = node.Label
+			}
+		}
+
+		if srcName == "" || tarName == "" {
+			continue
+		}
+
 		srcUID := MakeUID(srcLabel, srcName)
 		tarUID := MakeUID(tarLabel, tarName)
-
 		if srcUID == "" || tarUID == "" {
 			continue
 		}
 
-		relType := SanitizeLabel(r.Type)
-		relBaseUID := srcUID + "|" + relType + "|" + tarUID
-		uid := MakeUID("relationship", relBaseUID)
-
-		if r.Properties == nil {
-			r.Properties = map[string]any{}
+		// Ensure relationship endpoints exist in Nodes so Neo4j MATCH never drops valid edges.
+		if srcLabel != "" && !seenNodeUIDs[srcUID] {
+			seenNodeUIDs[srcUID] = true
+			nodes = append(nodes, stubNode(srcName, srcLabel, srcUID, chunk.ChunkID, r.Metadata.Confidence, now))
+		}
+		if tarLabel != "" && !seenNodeUIDs[tarUID] {
+			seenNodeUIDs[tarUID] = true
+			nodes = append(nodes, stubNode(tarName, tarLabel, tarUID, chunk.ChunkID, r.Metadata.Confidence, now))
 		}
 
-		rels = append(rels, Relationship{
-			Type:        relType,
-			SourceName:  srcName,
-			TargetName:  tarName,
-			SourceUID:   srcUID,
-			TargetUID:   tarUID,
-			SourceLabel: srcLabel,
-			TargetLabel: tarLabel,
-			UID:         uid,
-			Properties:  r.Properties,
-			Metadata: Metadata{
-				UID:        uid,
-				SourceID:   chunk.ChunkID,
-				Confidence: clampConfidence(r.Metadata.Confidence),
-				TValid:     parseTimePtr(r.Metadata.TValid),
-				TInvalid:   parseTimePtr(r.Metadata.TInvalid),
-				TIngest:    now,
-			},
-		})
+		rel := buildRelationship(r, srcName, srcLabel, srcUID, tarName, tarLabel, tarUID, chunk.ChunkID, now)
+		if seenRelUIDs[rel.UID] {
+			continue
+		}
+		seenRelUIDs[rel.UID] = true
+		rels = append(rels, rel)
 	}
 
 	return &GraphResult{
@@ -288,8 +225,172 @@ func normalizeExtractionOptimized(out *LLMExtractionResult, chunk Chunk) *GraphR
 	}
 }
 
-func validateExtraction(graph *GraphResult, schema *SchemaContract) error {
+func normalizeNodes(rawNodes []LLMNode, chunkID string, now time.Time) ([]Node, map[string]Node) {
+	nodes := make([]Node, 0, len(rawNodes))
+	byName := make(map[string]Node, len(rawNodes))
+	idxByUID := make(map[string]int, len(rawNodes))
 
+	for _, n := range rawNodes {
+		name := CanonicalName(n.Name)
+		label := SanitizeLabel(n.Label)
+		if name == "" || label == "" {
+			nodes = append(nodes, Node{Name: name, Label: label})
+			continue
+		}
+
+		uid := MakeUID(label, name)
+		props := cleanExtractedProperties(n.Properties, name)
+
+		if existingIdx, exists := idxByUID[uid]; exists {
+			for k, v := range props {
+				if _, has := nodes[existingIdx].Properties[k]; !has {
+					nodes[existingIdx].Properties[k] = v
+				}
+			}
+			continue
+		}
+
+		node := Node{
+			Name:       name,
+			Label:      label,
+			UID:        uid,
+			Properties: props,
+			Metadata: Metadata{
+				UID:        uid,
+				SourceID:   chunkID,
+				Confidence: clampConfidence(n.Metadata.Confidence),
+				TValid:     parseTimePtr(n.Metadata.TValid),
+				TInvalid:   parseTimePtr(n.Metadata.TInvalid),
+				TIngest:    now,
+			},
+		}
+		idxByUID[uid] = len(nodes)
+		nodes = append(nodes, node)
+		byName[NormalizeKey(name)] = node
+	}
+
+	return nodes, byName
+}
+
+func stubNode(name, label, uid, chunkID string, confidence float64, now time.Time) Node {
+	return Node{
+		Name:       name,
+		Label:      label,
+		UID:        uid,
+		Properties: map[string]any{},
+		Metadata: Metadata{
+			UID:        uid,
+			SourceID:   chunkID,
+			Confidence: clampConfidence(confidence),
+			TIngest:    now,
+		},
+	}
+}
+
+func buildRelationship(
+	r LLMRelationship,
+	srcName, srcLabel, srcUID string,
+	tarName, tarLabel, tarUID string,
+	chunkID string,
+	now time.Time,
+) Relationship {
+	rawRelType := SanitizeLabel(r.Type)
+	relType := canonicalRelType(rawRelType)
+	relName := resolveRelationshipName(r.Name, r.Properties, rawRelType)
+
+	// Include normalized predicate name in UID so distinct relationships of the same type stay unique.
+	relBaseUID := srcUID + "|" + relType + "|" + NormalizeKey(relName) + "|" + tarUID
+	uid := MakeUID("relationship", relBaseUID)
+
+	props := cleanExtractedProperties(r.Properties, "")
+	delete(props, "name")
+	delete(props, "predicate")
+	delete(props, "relation")
+
+	return Relationship{
+		Type:        relType,
+		Name:        relName,
+		SourceName:  srcName,
+		TargetName:  tarName,
+		SourceUID:   srcUID,
+		TargetUID:   tarUID,
+		SourceLabel: srcLabel,
+		TargetLabel: tarLabel,
+		UID:         uid,
+		Properties:  props,
+		Metadata: Metadata{
+			UID:        uid,
+			SourceID:   chunkID,
+			Confidence: clampConfidence(r.Metadata.Confidence),
+			TValid:     parseTimePtr(r.Metadata.TValid),
+			TInvalid:   parseTimePtr(r.Metadata.TInvalid),
+			TIngest:    now,
+		},
+	}
+}
+
+func resolveRelationshipName(explicit string, props map[string]any, relType string) string {
+	if name := CanonicalName(explicit); name != "" {
+		return name
+	}
+	for _, key := range []string{"name", "predicate", "relation"} {
+		if s, ok := props[key].(string); ok {
+			if name := CanonicalName(s); name != "" {
+				return name
+			}
+		}
+	}
+	return strings.ReplaceAll(strings.ToLower(relType), "_", " ")
+}
+
+func canonicalRelType(relType string) string {
+	switch strings.ToUpper(relType) {
+	case "WORKS_AT", "BELONGS_TO", "MEMBER_OF":
+		return "PART_OF"
+	case "LOCATED_AT", "BASED_IN", "HOSTED_IN":
+		return "LOCATED_IN"
+	case "REQUIRES", "RELIES_ON":
+		return "DEPENDS_ON"
+	case "LEADS_TO", "RESULTS_IN", "PRODUCES", "IMPROVES":
+		return "CAUSES"
+	case "CAUSED_BY", "INITIATED_BY":
+		return "TRIGGERED_BY"
+	case "CONDUCTED_BY", "EXECUTED_BY", "CREATED_BY":
+		return "PERFORMED_BY"
+	case "IMPACTS", "TREATS", "STUDIES", "OBSERVES":
+		return "AFFECTS"
+	case "ADOPTED", "USES", "APPLIES", "FOLLOWS":
+		return "APPLIED_TO"
+	default:
+		return strings.ToUpper(relType)
+	}
+}
+
+func cleanExtractedProperties(props map[string]any, nodeName string) map[string]any {
+	out := make(map[string]any, len(props))
+	for k, v := range props {
+		k = strings.TrimSpace(k)
+		if k == "" || v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			// Drop redundant name/canonical_name duplicates on nodes since Node.Name is authoritative.
+			if nodeName != "" && (k == "canonical_name" || k == "name") && strings.EqualFold(s, nodeName) {
+				continue
+			}
+			out[k] = s
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func validateExtraction(graph *GraphResult, schema *SchemaContract) error {
 	for _, n := range graph.Nodes {
 		if n.Name == "" || n.Label == "" {
 			return fmt.Errorf("node identity failure: missing name or label")
@@ -303,13 +404,17 @@ func validateExtraction(graph *GraphResult, schema *SchemaContract) error {
 		if r.Type == "" || r.SourceUID == "" || r.TargetUID == "" {
 			return fmt.Errorf("triple corruption: missing type or endpoints")
 		}
-
 		if !schema.AllowedRels[r.Type] {
 			return fmt.Errorf("ontological breach: invalid relationship type '%s'", r.Type)
 		}
-
 		if r.SourceLabel == "" || r.TargetLabel == "" {
-			return fmt.Errorf("index failure: relationship missing endpoint labels for UID %s for this relationship %s", r.UID, r.Type)
+			return fmt.Errorf("index failure: relationship missing endpoint labels for UID %s (%s)", r.UID, r.Type)
+		}
+		if !schema.AllowedLabels[r.SourceLabel] {
+			return fmt.Errorf("ontological breach: invalid source label '%s'", r.SourceLabel)
+		}
+		if !schema.AllowedLabels[r.TargetLabel] {
+			return fmt.Errorf("ontological breach: invalid target label '%s'", r.TargetLabel)
 		}
 	}
 
@@ -364,18 +469,20 @@ var defaultHTTPClient = &http.Client{
 
 // HTTPLLMClient calls any local or cloud OpenAI-compatible chat-completions API.
 type HTTPLLMClient struct {
-	BaseURL    string
-	APIKey     string
-	Model      string
-	HTTPClient *http.Client
+	BaseURL         string
+	APIKey          string
+	Model           string
+	ReasoningEffort string
+	HTTPClient      *http.Client
 }
 
-// NewHTTPLLMClientFromEnv configures an HTTPLLMClient from LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL.
+// NewHTTPLLMClientFromEnv configures an HTTPLLMClient from LLM_* env vars.
 func NewHTTPLLMClientFromEnv() *HTTPLLMClient {
 	return &HTTPLLMClient{
-		BaseURL: strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
-		APIKey:  strings.TrimSpace(os.Getenv("LLM_API_KEY")),
-		Model:   strings.TrimSpace(os.Getenv("LLM_MODEL")),
+		BaseURL:         strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
+		APIKey:          strings.TrimSpace(os.Getenv("LLM_API_KEY")),
+		Model:           strings.TrimSpace(os.Getenv("LLM_MODEL")),
+		ReasoningEffort: strings.TrimSpace(os.Getenv("LLM_REASONING_EFFORT")),
 	}
 }
 
@@ -388,12 +495,16 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 	baseURL := strings.TrimSpace(c.BaseURL)
 	apiKey := strings.TrimSpace(c.APIKey)
 	model := strings.TrimSpace(c.Model)
+	reasoningEffort := strings.TrimSpace(c.ReasoningEffort)
 
 	if baseURL == "" {
 		baseURL = strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
-		// Only inherit LLM_API_KEY with LLM_BASE_URL so credentials never leak to an explicit BaseURL.
+		// Only inherit LLM_API_KEY / LLM_REASONING_EFFORT with LLM_BASE_URL so settings stay scoped to env endpoint.
 		if apiKey == "" {
 			apiKey = strings.TrimSpace(os.Getenv("LLM_API_KEY"))
+		}
+		if reasoningEffort == "" {
+			reasoningEffort = strings.TrimSpace(os.Getenv("LLM_REASONING_EFFORT"))
 		}
 	}
 	if model == "" {
@@ -418,6 +529,9 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 		"response_format": map[string]string{
 			"type": "json_object",
 		},
+	}
+	if reasoningEffort != "" {
+		payload["reasoning_effort"] = reasoningEffort
 	}
 
 	body, err := json.Marshal(payload)
@@ -457,7 +571,8 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 
 	var result struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -468,6 +583,9 @@ func (c *HTTPLLMClient) Extract(ctx context.Context, systemPrompt, userPrompt st
 	}
 	if len(result.Choices) == 0 {
 		return "", fmt.Errorf("empty response | raw: %s", string(respBody))
+	}
+	if result.Choices[0].FinishReason == "length" {
+		return "", fmt.Errorf("llm response truncated (finish_reason=length); reduce CHUNK_TOKENS or raise model context")
 	}
 
 	content := strings.TrimSpace(result.Choices[0].Message.Content)

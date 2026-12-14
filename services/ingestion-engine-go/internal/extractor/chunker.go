@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	DefaultChunkTokens  = 700
+	DefaultChunkTokens  = 400
 	DefaultChunkOverlap = 0.1
 )
 

@@ -3,6 +3,7 @@ package extractor
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -41,29 +42,50 @@ func LoadOnthology(path string) (*SchemaContract, error) {
 
 	var nodes strings.Builder
 	var rels strings.Builder
+	var promptRels strings.Builder
 	var meta strings.Builder
 
-	for name, def := range raw.Nodes {
+	nodeNames := sortedKeys(raw.Nodes)
+	for _, name := range nodeNames {
+		def := raw.Nodes[name]
 		nodes.WriteString(fmt.Sprintf("- %s: %s\n", name, def.Description))
 
-		for field, desc := range def.Fields {
-			nodes.WriteString(fmt.Sprintf("  • %s: %s\n", field, desc))
+		for _, field := range sortedKeys(def.Fields) {
+			nodes.WriteString(fmt.Sprintf("  • %s: %s\n", field, def.Fields[field]))
 		}
 	}
 
-	for name, desc := range raw.Relationships {
-		rels.WriteString((fmt.Sprintf("- %s: %s\n", name, desc)))
+	relNames := sortedKeys(raw.Relationships)
+	for _, name := range relNames {
+		line := fmt.Sprintf("- %s: %s\n", name, raw.Relationships[name])
+		rels.WriteString(line)
+		// Omit system-managed and catch-all types here; ASSOCIATED_WITH is appended last as fallback.
+		if name != "MENTIONED_IN" && name != "ASSOCIATED_WITH" {
+			promptRels.WriteString(line)
+		}
+	}
+	if desc, ok := raw.Relationships["ASSOCIATED_WITH"]; ok {
+		promptRels.WriteString(fmt.Sprintf("- ASSOCIATED_WITH: %s\n", desc))
 	}
 
-	for name, desc := range raw.MetadataSchema {
-		meta.WriteString(fmt.Sprintf("- %s: %s\n", name, desc))
+	for _, name := range sortedKeys(raw.MetadataSchema) {
+		meta.WriteString(fmt.Sprintf("- %s: %s\n", name, raw.MetadataSchema[name]))
 	}
 
 	return &SchemaContract{
 		NodeDetails:         nodes.String(),
-		RelationshipDetails: rels.String(),
+		RelationshipDetails: promptRels.String(),
 		MetadataDetails:     meta.String(),
 		AllowedLabels:       parseAllowedItems(nodes.String()),
 		AllowedRels:         parseAllowedItems(rels.String()),
 	}, nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

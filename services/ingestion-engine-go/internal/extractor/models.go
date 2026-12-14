@@ -19,6 +19,7 @@ type LLMNode struct {
 
 type LLMRelationship struct {
 	Type        string                 `json:"type"`
+	Name        string                 `json:"name,omitempty"`
 	SourceName  string                 `json:"source_name"`
 	SourceLabel string                 `json:"source_label"`
 	TargetName  string                 `json:"target_name"`
@@ -53,6 +54,7 @@ type Node struct {
 
 type Relationship struct {
 	Type        string                 `json:"type"`
+	Name        string                 `json:"name"`
 	SourceName  string                 `json:"source_name"`
 	SourceUID   string                 `json:"source_uid"`
 	SourceLabel string                 `json:"source_label"`

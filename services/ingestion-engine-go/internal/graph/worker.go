@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"ingestion-engine-go/internal/extractor"
 	"log"
@@ -302,6 +303,7 @@ MERGE (a)-[rel:%s {uid: r.uid}]->(b)
 SET rel._lock = true
 WITH rel, r
 SET rel += r.properties,
+    rel.name = CASE WHEN r.name <> "" THEN r.name ELSE rel.name END,
     rel.source_id = r.source_id,
     rel.confidence = r.confidence,
     rel.t_valid = r.t_valid,
@@ -329,12 +331,12 @@ func nodesToMap(nodes []extractor.Node) []map[string]any {
 		out = append(out, map[string]any{
 			"uid":        n.UID,
 			"name":       n.Name,
-			"properties": n.Properties,
+			"properties": sanitizeNeo4jProperties(n.Properties),
 
 			"source_id":  n.Metadata.SourceID,
 			"confidence": n.Metadata.Confidence,
-			"t_valid":    n.Metadata.TValid,
-			"t_invalid":  n.Metadata.TInvalid,
+			"t_valid":    derefTime(n.Metadata.TValid),
+			"t_invalid":  derefTime(n.Metadata.TInvalid),
 			"t_ingest":   n.Metadata.TIngest,
 		})
 	}
@@ -370,17 +372,18 @@ func relsToMap(rels []extractor.Relationship) []map[string]any {
 
 	for _, r := range rels {
 		out = append(out, map[string]any{
-			"uid": r.UID,
+			"uid":  r.UID,
+			"name": r.Name,
 
 			"source_uid": r.SourceUID,
 			"target_uid": r.TargetUID,
 
-			"properties": r.Properties,
+			"properties": sanitizeNeo4jProperties(r.Properties),
 
 			"source_id":  r.Metadata.SourceID,
 			"confidence": r.Metadata.Confidence,
-			"t_valid":    r.Metadata.TValid,
-			"t_invalid":  r.Metadata.TInvalid,
+			"t_valid":    derefTime(r.Metadata.TValid),
+			"t_invalid":  derefTime(r.Metadata.TInvalid),
 			"t_ingest":   r.Metadata.TIngest,
 		})
 	}
@@ -434,11 +437,11 @@ SET x.name = $name,
 	_, err := tx.Run(ctx, query, map[string]any{
 		"uid":        n.UID,
 		"name":       n.Name,
-		"props":      n.Properties,
+		"props":      sanitizeNeo4jProperties(n.Properties),
 		"source_id":  n.Metadata.SourceID,
 		"confidence": n.Metadata.Confidence,
-		"t_valid":    n.Metadata.TValid,
-		"t_invalid":  n.Metadata.TInvalid,
+		"t_valid":    derefTime(n.Metadata.TValid),
+		"t_invalid":  derefTime(n.Metadata.TInvalid),
 		"t_ingest":   n.Metadata.TIngest,
 	})
 
@@ -456,6 +459,7 @@ MATCH (a {uid: $source_uid})
 MATCH (b {uid: $target_uid})
 MERGE (a)-[rel:%s {uid: $uid}]->(b)
 SET rel += $props,
+    rel.name = CASE WHEN $name <> "" THEN $name ELSE rel.name END,
     rel.source_id = $source_id,
     rel.confidence = $confidence,
     rel.t_valid = $t_valid,
@@ -465,13 +469,14 @@ SET rel += $props,
 
 	_, err := tx.Run(ctx, query, map[string]any{
 		"uid":        r.UID,
+		"name":       r.Name,
 		"source_uid": r.SourceUID,
 		"target_uid": r.TargetUID,
-		"props":      r.Properties,
+		"props":      sanitizeNeo4jProperties(r.Properties),
 		"source_id":  r.Metadata.SourceID,
 		"confidence": r.Metadata.Confidence,
-		"t_valid":    r.Metadata.TValid,
-		"t_invalid":  r.Metadata.TInvalid,
+		"t_valid":    derefTime(r.Metadata.TValid),
+		"t_invalid":  derefTime(r.Metadata.TInvalid),
 		"t_ingest":   r.Metadata.TIngest,
 	})
 
@@ -492,6 +497,7 @@ MERGE (a)-[rel:%s {uid: r.uid}]->(b)
 SET rel._lock = true
 WITH rel, r
 SET rel += r.properties,
+    rel.name = CASE WHEN r.name <> "" THEN r.name ELSE rel.name END,
     rel.source_id = r.source_id,
     rel.confidence = r.confidence,
     rel.t_valid = r.t_valid,
@@ -523,4 +529,170 @@ func groupRelationshipsByType(rels []extractor.Relationship) map[string][]extrac
 	}
 
 	return out
+}
+
+// Flatten single-level maps and encode deeper/mixed structures so all properties stay Neo4j-safe and readable.
+func sanitizeNeo4jProperties(props map[string]any) map[string]any {
+	out := make(map[string]any, len(props))
+	var nestedKeys []string
+
+	for k, v := range props {
+		if isReservedPropKey(k) || v == nil {
+			continue
+		}
+		if _, isMap := v.(map[string]any); isMap {
+			nestedKeys = append(nestedKeys, k)
+			continue
+		}
+		if sanitized, ok := sanitizeNeo4jValue(v); ok {
+			out[k] = sanitized
+		}
+	}
+
+	for _, k := range nestedKeys {
+		flattenMapInto(out, k, props[k].(map[string]any))
+	}
+	return out
+}
+
+func isReservedPropKey(k string) bool {
+	switch k {
+	case "", "uid", "name", "_lock", "source_id", "t_ingest":
+		return true
+	}
+	return false
+}
+
+func derefTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return *t
+}
+
+func flattenMapInto(out map[string]any, parent string, nested map[string]any) {
+	promoteDirect := parent == "attributes" || parent == "parameters"
+	for subKey, subVal := range nested {
+		if subKey == "" || subVal == nil {
+			continue
+		}
+		targetKey := parent + "_" + subKey
+		if promoteDirect && !isReservedPropKey(subKey) {
+			if _, exists := out[subKey]; !exists {
+				targetKey = subKey
+			}
+		}
+		if isReservedPropKey(targetKey) {
+			continue
+		}
+		if sanitized, ok := sanitizeNeo4jValue(subVal); ok {
+			out[targetKey] = sanitized
+		}
+	}
+}
+
+func sanitizeNeo4jValue(v any) (any, bool) {
+	if v == nil {
+		return nil, false
+	}
+
+	switch val := v.(type) {
+	case string:
+		if val == "" {
+			return nil, false
+		}
+		return val, true
+	case bool, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, float32, float64, time.Time:
+		return val, true
+	case *time.Time:
+		if val == nil {
+			return nil, false
+		}
+		return *val, true
+	case []string:
+		if len(val) == 0 {
+			return nil, false
+		}
+		return val, true
+	case []int64:
+		if len(val) == 0 {
+			return nil, false
+		}
+		return val, true
+	case []float64:
+		if len(val) == 0 {
+			return nil, false
+		}
+		return val, true
+	case []bool:
+		if len(val) == 0 {
+			return nil, false
+		}
+		return val, true
+	case []any:
+		return sanitizeNeo4jSlice(val)
+	default:
+		b, err := json.Marshal(val)
+		if err != nil {
+			return fmt.Sprint(val), true
+		}
+		return string(b), true
+	}
+}
+
+func sanitizeNeo4jSlice(items []any) (any, bool) {
+	if len(items) == 0 {
+		return nil, false
+	}
+
+	if strs, ok := sliceAs[string](items); ok {
+		return strs, true
+	}
+	if bools, ok := sliceAs[bool](items); ok {
+		return bools, true
+	}
+	if ints, ok := sliceAs[int64](items); ok {
+		return ints, true
+	}
+	if floats, ok := sliceAsFloat64(items); ok {
+		return floats, true
+	}
+
+	b, err := json.Marshal(items)
+	if err != nil {
+		return fmt.Sprint(items), true
+	}
+	return string(b), true
+}
+
+func sliceAs[T any](items []any) ([]T, bool) {
+	out := make([]T, len(items))
+	for i, item := range items {
+		v, ok := item.(T)
+		if !ok {
+			return nil, false
+		}
+		out[i] = v
+	}
+	return out, true
+}
+
+func sliceAsFloat64(items []any) ([]float64, bool) {
+	out := make([]float64, len(items))
+	for i, item := range items {
+		switch n := item.(type) {
+		case float64:
+			out[i] = n
+		case float32:
+			out[i] = float64(n)
+		case int:
+			out[i] = float64(n)
+		case int64:
+			out[i] = float64(n)
+		default:
+			return nil, false
+		}
+	}
+	return out, true
 }

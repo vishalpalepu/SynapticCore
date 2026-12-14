@@ -13,10 +13,11 @@ type capturedChatRequest struct {
 	Path          string
 	Authorization string
 	Body          struct {
-		Model          string              `json:"model"`
-		Messages       []map[string]string `json:"messages"`
-		Temperature    float64             `json:"temperature"`
-		ResponseFormat map[string]string   `json:"response_format"`
+		Model           string              `json:"model"`
+		Messages        []map[string]string `json:"messages"`
+		Temperature     float64             `json:"temperature"`
+		ResponseFormat  map[string]string   `json:"response_format"`
+		ReasoningEffort string              `json:"reasoning_effort"`
 	}
 }
 
@@ -161,6 +162,7 @@ func TestHTTPLLMClientExplicitOverridesEnvWithoutLeakingKey(t *testing.T) {
 	t.Setenv("LLM_BASE_URL", "https://api.example.com/v1")
 	t.Setenv("LLM_API_KEY", "env-cloud-secret")
 	t.Setenv("LLM_MODEL", "env-model")
+	t.Setenv("LLM_REASONING_EFFORT", "none")
 
 	client := &HTTPLLMClient{
 		BaseURL: srv.URL + "/v1",
@@ -178,6 +180,9 @@ func TestHTTPLLMClientExplicitOverridesEnvWithoutLeakingKey(t *testing.T) {
 	}
 	if captured[0].Body.Model != "explicit-local-model" {
 		t.Fatalf("model = %q, want explicit-local-model", captured[0].Body.Model)
+	}
+	if captured[0].Body.ReasoningEffort != "" {
+		t.Fatalf("expected no leaked reasoning_effort, got %q", captured[0].Body.ReasoningEffort)
 	}
 }
 
@@ -251,5 +256,124 @@ func TestHTTPLLMClientValidationAndErrors(t *testing.T) {
 
 	if _, err := (&HTTPLLMClient{BaseURL: emptySrv.URL, Model: "m"}).Extract(context.Background(), "s", "u"); err == nil || !strings.Contains(err.Error(), "empty content") {
 		t.Fatalf("expected empty content error, got %v", err)
+	}
+
+	truncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"content":"{\"nodes\":[{\"name\":\"A\""}}]}`))
+	}))
+	defer truncSrv.Close()
+
+	if _, err := (&HTTPLLMClient{BaseURL: truncSrv.URL, Model: "m"}).Extract(context.Background(), "s", "u"); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("expected truncated error, got %v", err)
+	}
+}
+
+func TestLoadOnthologyDeterministicOrderAndFallback(t *testing.T) {
+	schema, err := LoadOnthology("../../../../shared/docs/onthology-v1.yaml")
+	if err != nil {
+		t.Fatalf("LoadOnthology failed: %v", err)
+	}
+
+	for _, rel := range []string{"PART_OF", "LOCATED_IN", "DEPENDS_ON", "CAUSES", "TRIGGERED_BY", "PERFORMED_BY", "AFFECTS", "APPLIED_TO", "ASSOCIATED_WITH", "MENTIONED_IN"} {
+		if !schema.AllowedRels[rel] {
+			t.Errorf("expected relationship %s in AllowedRels", rel)
+		}
+	}
+
+	if strings.Contains(schema.RelationshipDetails, "MENTIONED_IN") {
+		t.Errorf("MENTIONED_IN should not be exposed in LLM prompt RelationshipDetails")
+	}
+	if !strings.HasSuffix(strings.TrimSpace(schema.RelationshipDetails), "- ASSOCIATED_WITH: Fallback ONLY when no specific relationship type above fits") {
+		t.Errorf("expected ASSOCIATED_WITH last as fallback in RelationshipDetails, got:\n%s", schema.RelationshipDetails)
+	}
+}
+
+func TestNormalizeExtractionNamedRelationshipsAndCleanProperties(t *testing.T) {
+	raw := &LLMExtractionResult{
+		Nodes: []LLMNode{
+			{
+				Name:  "Alice",
+				Label: "Entity",
+				Properties: map[string]any{
+					"canonical_name": "Alice",
+					"type_label":     "Engineer",
+					"empty_field":    "",
+				},
+				Metadata: LLMMetadata{Confidence: 0.95},
+			},
+			{
+				Name:       "Metro Hospital",
+				Label:      "Entity",
+				Properties: map[string]any{"type_label": "Hospital"},
+				Metadata:   LLMMetadata{Confidence: 0.9},
+			},
+		},
+		Relationships: []LLMRelationship{
+			{
+				Type:        "ASSOCIATED_WITH",
+				Name:        "admitted to",
+				SourceName:  "Alice",
+				SourceLabel: "Entity",
+				TargetName:  "Metro Hospital",
+				TargetLabel: "Entity",
+				Properties: map[string]any{
+					"name":        "admitted to",
+					"description": "Alice was admitted to Metro Hospital.",
+				},
+				Metadata: LLMMetadata{Confidence: 0.9},
+			},
+			{
+				Type:        "ASSOCIATED_WITH",
+				Name:        "employed at",
+				SourceName:  "Alice",
+				SourceLabel: "Entity",
+				TargetName:  "Metro Hospital",
+				TargetLabel: "Entity",
+				Properties: map[string]any{
+					"description": "Alice also works at Metro Hospital.",
+				},
+				Metadata: LLMMetadata{Confidence: 0.9},
+			},
+			{
+				Type:        "LOCATED_IN",
+				Name:        "located in",
+				SourceName:  "Metro Hospital",
+				SourceLabel: "Entity",
+				TargetName:  "Boston",
+				TargetLabel: "Entity",
+				Metadata:    LLMMetadata{Confidence: 0.85},
+			},
+		},
+	}
+
+	graph := normalizeExtractionOptimized(raw, Chunk{DocID: "doc-1", ChunkID: "doc-1-chunk-0"})
+
+	// Missing endpoint Boston should be synthesized so Neo4j MATCH does not drop LOCATED_IN.
+	if len(graph.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes (including synthesized Boston), got %d", len(graph.Nodes))
+	}
+	alice := graph.Nodes[0]
+	if _, hasCanonical := alice.Properties["canonical_name"]; hasCanonical {
+		t.Errorf("did not expect redundant canonical_name in node properties")
+	}
+	if _, hasEmpty := alice.Properties["empty_field"]; hasEmpty {
+		t.Errorf("did not expect empty string property in node properties")
+	}
+	if alice.Properties["type_label"] != "Engineer" {
+		t.Errorf("expected type_label=Engineer, got %v", alice.Properties["type_label"])
+	}
+
+	if len(graph.Relationships) != 3 {
+		t.Fatalf("expected 3 relationships, got %d", len(graph.Relationships))
+	}
+	if graph.Relationships[0].Name != "admitted to" || graph.Relationships[1].Name != "employed at" {
+		t.Errorf("unexpected relationship names: %q, %q", graph.Relationships[0].Name, graph.Relationships[1].Name)
+	}
+	if graph.Relationships[0].UID == graph.Relationships[1].UID {
+		t.Errorf("expected distinct UIDs for distinct named relationships under same type, got %s", graph.Relationships[0].UID)
+	}
+	if _, dupName := graph.Relationships[0].Properties["name"]; dupName {
+		t.Errorf("did not expect duplicate name key inside relationship Properties")
 	}
 }
